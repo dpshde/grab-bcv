@@ -275,7 +275,7 @@ function parseReferenceToken(token: string): PassagePart {
 
 function createNaturalPassagePart(bookRaw: string, chapterRaw: string, verseRaw?: string): PassagePart | null {
   // Only a leading ordinal ("1 John", "1st John") may contain digits. "Josh. 3.1 6" is not a book.
-  if (/\d/.test(bookRaw.trim().replace(/^[1-3](?:st|nd|rd)?\b/i, ""))) {
+  if (/\d/.test(bookRaw.trim().replace(/^[1-3](?:st|nd|rd)?/i, ""))) {
     return null;
   }
 

@@ -36,6 +36,17 @@ describe("British-style references", () => {
     expect(find("(Jud 5)")).toEqual(["JDG.5"]);
   });
 
+  it.each([
+    ["1John 3:16", "1JN.3.16"],
+    ["1Cor 13:4", "1CO.13.4"],
+    ["2Tim 3:16", "2TI.3.16"],
+    ["1JN 1:7", "1JN.1.7"],
+    ["1st John 3:16", "1JN.3.16"],
+  ])("still reads compact numbered books: %s", (input, canonical) => {
+    expect(parsePassage(input).canonical).toBe(canonical);
+    expect(find(`Read ${input} today`)).toEqual([canonical]);
+  });
+
   it("keeps verse caps for single-chapter books", () => {
     expect(() => parsePassage("Jude 30")).toThrowError("Jude 1 has 25 verses.");
     expect(parsePassage("Jude 1").canonical).toBe("JUD.1");
