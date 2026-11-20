@@ -26,11 +26,20 @@ function normalizeToken(input: string): string {
     .toUpperCase();
 }
 
+/** British "and following" suffix: "James 3.2ff." starts at verse 2. */
+const FOLLOWING_SUFFIX_REGEX = /(\d)\s*ff?\.?\s*$/i;
+
 function normalizeNaturalToken(input: string): string {
   return normalizePassageIntakeText(input)
     .trim()
+    .replace(FOLLOWING_SUFFIX_REGEX, "$1")
     .replace(/[,;]+/g, " ")
     .replace(/\s+/g, " ");
+}
+
+/** "John 3:16, 18" or "Josh. 3.1, 6.12" is a list, which a single passage cannot represent. */
+function hasReferenceList(input: string): boolean {
+  return /\d\s*[,;]\s*\d/.test(normalizePassageIntakeText(input));
 }
 
 function toPositiveIntegerOrNull(value: string): number | null {
@@ -265,6 +274,11 @@ function parseReferenceToken(token: string): PassagePart {
 }
 
 function createNaturalPassagePart(bookRaw: string, chapterRaw: string, verseRaw?: string): PassagePart | null {
+  // Only a leading ordinal ("1 John", "1st John") may contain digits. "Josh. 3.1 6" is not a book.
+  if (/\d/.test(bookRaw.trim().replace(/^[1-3](?:st|nd|rd)?\b/i, ""))) {
+    return null;
+  }
+
   const primaryBook = resolveBookAlias(bookRaw);
   if (!primaryBook) {
     return null;
@@ -273,6 +287,11 @@ function createNaturalPassagePart(bookRaw: string, chapterRaw: string, verseRaw?
   const chapter = toPositiveIntegerOrNull(chapterRaw);
   if (!chapter) {
     return null;
+  }
+
+  // Single-chapter books are cited by verse alone: "Jude 3", "II John 12", "Philem. 10".
+  if (!verseRaw && chapter > 1 && getMaxChapter(primaryBook) === 1) {
+    return createNaturalPassagePart(bookRaw, "1", chapterRaw);
   }
 
   let book = primaryBook;
@@ -552,6 +571,10 @@ function canonicalize(start: PassagePart, end: PassagePart): { canonical: string
 export function parsePassage(input: string): ParsedPassage {
   if (!input?.trim()) {
     throw new PassageParseError("EMPTY", "Passage is required.");
+  }
+
+  if (hasReferenceList(input)) {
+    throw new PassageParseError("INVALID_FORMAT", PASSAGE_FORMAT_ERROR_MESSAGE);
   }
 
   const normalized = normalizePassageInput(input);

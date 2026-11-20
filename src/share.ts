@@ -52,7 +52,7 @@ const SHARE_QUERY_KEYS = ["reference", "passage", "search", "q", "ref", "scriptu
 const LOGOS_NEW_TESTAMENT_OFFSET = 21;
 const URL_TOKEN_PATTERN = "(?:https?:\\/\\/|[a-z][a-z0-9+.-]*:\\/\\/|www\\.)[^\\s)]+";
 const REFERENCE_TOKEN_PATTERN =
-  "(?<![A-Za-z0-9])(?:([1-3]?[A-Za-z]{2,})\\.\\d+(?:\\.\\d+)?(?:-[1-3]?[A-Za-z]{2,}\\.\\d+\\.\\d+|-\\d+)?(?:\\.[A-Za-z0-9]{2,8})?|((?:[1-3](?:st|nd|rd)?\\s*|(?:first|second|third|i{1,3})\\s+)?[A-Za-z]+(?:\\s+of\\s+[A-Za-z]+)?)\\s*\\d+(?:(?::|\\s)\\d+)?(?:-\\d+)?)";
+  "(?<![A-Za-z0-9])(?:([1-3]?[A-Za-z]{2,})\\.\\d+(?:\\.\\d+)?(?:-[1-3]?[A-Za-z]{2,}\\.\\d+\\.\\d+|-\\d+)?(?:\\.[A-Za-z0-9]{2,8})?|((?:[1-3](?:st|nd|rd)?\\s*|(?:first|second|third|i{1,3})\\s+)?[A-Za-z]+(?:\\s+of\\s+[A-Za-z]+)?)\\.?\\s*\\d+(?:(?::|\\s|\\.(?=\\d)|\\.\\s(?=\\d+\\s*ff?\\b))\\d+)?(?:-\\d+)?(?:\\s*ff?\\.?(?![A-Za-z]))?)";
 const LEADING_WRAPPER_REGEX = /^[([{"'`]+/;
 const TRAILING_WRAPPER_REGEX = /[)\]}",;.!?'`]+$/;
 const DEFAULT_ROUTE_BASE_URL = "https://route.bible";
@@ -327,7 +327,7 @@ function parseVerseList(value: string): string[] {
   const normalized = normalizeCandidateToken(normalizePassageIntakeText(tryDecode(value)))
     .replace(/\.[A-Za-z][A-Za-z0-9]{1,7}$/, "");
   const parts = normalized.split(/\s*[,;]\s*/);
-  if (parts.length < 2 || !parts.slice(1).every((part) => /^\d+(?:-\d+)?$/.test(part))) {
+  if (parts.length < 2 || !parts.slice(1).every((part) => /^\d+(?:[:.]\d+)?(?:-\d+)?$/.test(part))) {
     return [];
   }
 
@@ -338,7 +338,10 @@ function parseVerseList(value: string): string[] {
 
   const canonicals = [first.canonical];
   for (const part of parts.slice(1)) {
-    const parsed = tryParseCanonical(`${first.start.book}.${first.start.chapter}.${part}`);
+    const chapterAndVerse = part.match(/^(\d+)[:.](\d+(?:-\d+)?)$/);
+    const parsed = chapterAndVerse
+      ? tryParseCanonical(`${first.start.book}.${chapterAndVerse[1]}.${chapterAndVerse[2]}`)
+      : tryParseCanonical(`${first.start.book}.${first.start.chapter}.${part}`);
     if (!parsed) {
       return [];
     }
@@ -372,7 +375,8 @@ function extractReferenceMatches(text: string): CandidateMatch[] {
         break;
       }
 
-      const continuation = after.match(/^\s*[,;]\s*\d+(?:-\d+)?(?![A-Za-z0-9:]|[.-]\d)/)?.[0];
+      // ", 18" adds a verse; ", 6.12" or ", 4:2" moves to another chapter of the same book.
+      const continuation = after.match(/^\s*[,;]\s*\d+(?:[:.]\d+)?(?:-\d+)?(?![A-Za-z0-9:]|[.-]\d)/)?.[0];
       if (!continuation) {
         invalidList = true;
         break;

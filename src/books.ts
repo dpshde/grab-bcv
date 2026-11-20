@@ -102,10 +102,10 @@ const BOOK_ALIAS_ENTRIES: Array<[OsisBookCode, string[]]> = [
   ["NEH", ["nehemiah", "neh", "ne"]],
   ["EST", ["esther", "est", "esth", "es"]],
   ["JOB", ["job", "jb"]],
-  ["PSA", ["psalms", "psalm", "ps", "psa"]],
+  ["PSA", ["psalms", "psalm", "ps", "psa", "pss"]],
   ["PRO", ["proverbs", "prov", "pro", "pr"]],
   ["ECC", ["ecclesiastes", "eccles", "eccl", "ecc", "ec"]],
-  ["SNG", ["songofsolomon", "songofsongs", "song", "sos", "ss", "canticles"]],
+  ["SNG", ["songofsolomon", "songofsongs", "song", "sos", "ss", "canticles", "cant", "sofs"]],
   ["ISA", ["isaiah", "isa", "is"]],
   ["JER", ["jeremiah", "jer", "je"]],
   ["LAM", ["lamentations", "lam", "la"]],
@@ -140,7 +140,7 @@ const BOOK_ALIAS_ENTRIES: Array<[OsisBookCode, string[]]> = [
   ["1TI", ["1timothy", "1tim", "1ti"]],
   ["2TI", ["2timothy", "2tim", "2ti"]],
   ["TIT", ["titus", "tit"]],
-  ["PHM", ["philemon", "phlm", "phm"]],
+  ["PHM", ["philemon", "philem", "phlm", "phm"]],
   ["HEB", ["hebrews", "heb", "he"]],
   ["JAS", ["james", "jas", "jm"]],
   ["1PE", ["1peter", "1pet", "1pe"]],
@@ -476,9 +476,31 @@ export function getMaxVerse(book: OsisBookCode, chapter: number): number | null 
   return getVerseCount(book, chapter);
 }
 
+/**
+ * Deuterocanonical/apocryphal books are outside the 66-book canon this library covers.
+ * Their abbreviations sit close to canonical ones ("Ecclus" vs "Eccl", "Bar" vs "Bart..."),
+ * so they must resolve to nothing rather than fuzzy-match a different book.
+ */
+const NON_CANONICAL_ALIAS_KEYS = new Set([
+  "ecclus", "ecclesiasticus", "sir", "sirach", "wis", "wisd", "wisdom", "wisdomofsolomon",
+  "tob", "tobit", "jdt", "judith", "bar", "baruch", "macc", "maccabees", "esd", "esdras",
+  "sus", "susanna", "bel", "belandthedragon", "prman", "prayerofmanasseh", "manasseh",
+  "addesth", "songofthreechildren", "songofthethreeholychildren", "epjer", "letterofjeremiah",
+].flatMap((key) => [key, ...["1", "2", "3", "4"].map((n) => `${n}${key}`)]));
+
+function isNonCanonicalBookAlias(input: string): boolean {
+  const key = toAliasKey(input);
+  const withoutRoman = key.replace(/^(?:iii|ii|iv|i)(?=[a-z]{3,})/, "");
+  return NON_CANONICAL_ALIAS_KEYS.has(key) || NON_CANONICAL_ALIAS_KEYS.has(withoutRoman);
+}
+
 export function resolveBookAlias(input: string): OsisBookCode | null {
   const key = toAliasKey(input);
   if (!key) {
+    return null;
+  }
+
+  if (isNonCanonicalBookAlias(input)) {
     return null;
   }
 

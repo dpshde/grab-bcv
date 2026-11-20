@@ -166,7 +166,6 @@ describe("findAnyPassage", () => {
     "Read John 3:16,18a today.",
     "Read John 3:16,37 today.",
     "Read John 3:16,20-18 today.",
-    "Read John 3:16,4:2 today.",
     "John 3,5",
     "John 3;5",
     "Read John 3,5 today.",
@@ -317,7 +316,7 @@ describe("tryParseAnyPassage", () => {
       expect(verseCap.error.message).toBe("John 3 has 36 verses.");
     }
 
-    const chapterCap = tryParseAnyPassage("Jude 2");
+    const chapterCap = tryParseAnyPassage("Jude 2:1");
     expect(chapterCap.ok).toBe(false);
     if (!chapterCap.ok) {
       expect(chapterCap.error.message).toBe("Jude has 1 chapter.");

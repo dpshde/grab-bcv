@@ -421,6 +421,12 @@ Runs `prepack` first, bumps patch only when local matches npm latest, then publi
 - Fuzzy ties also return `null`: `Jonh` is equally close to `John` and the Jonah alias `jona`. Exact aliases such as `Jon` (Jonah) and `Jud` (Jude) keep their meaning.
 - In free text, chapter-only references require an exact book alias, so `join 3 groups` does not become John 3. Standalone references and chapter:verse references still support typo correction.
 - With `{ multiple: true }`, `parseAnyPassage`, `findAnyPassage`, and `tryParseAnyPassage` support same-chapter verse lists separated by commas or semicolons, including ranges (`John 3:16,18-20`). Results preserve source order and omit duplicate passages. Explicit URL references, such as Bible.com paths and BibleGateway search values, also support these lists; arbitrary hyphenated URL slugs do not.
-- Single-result any-passage and share APIs skip verse lists rather than silently drop verses. Chapter lists (`John 3,5`), cross-chapter continuations (`John 3:16,4:2`), and lists with invalid verses or ranges are not supported. Separate complete references such as `John 3:16, 1 John 4:7` remain supported. `parsePassage` remains a single-contiguous-passage parser; use the multiple-result APIs for verse lists.
+- Single-result any-passage and share APIs skip verse lists rather than silently drop verses. With `{ multiple: true }`, a list may also move to another chapter of the same book (`John 3:16, 4:2`, `Josh. 3.1, 6.12`). Chapter lists (`John 3,5`) and lists with invalid verses or ranges are not supported. Separate complete references such as `John 3:16, 1 John 4:7` remain supported. `parsePassage` remains a single-contiguous-passage parser; use the multiple-result APIs for verse lists.
+- British and older academic citation styles are supported, in `parsePassage` and in free text:
+  - A full stop between chapter and verse, with or without a full stop after the book: `Ps. 133.1`, `Luke 24.30-31`, `I Thess. 3.10`.
+  - Single-chapter books cited by verse alone: `Jude 3`, `II John 12`, `Philem. 10`, `Obad. 4`. `Jude 1` still means the chapter, and `Jude 2:1` is a chapter-cap error.
+  - "And following": `James 3.2ff.` and `Rom. 8.28f.` resolve to the starting verse (`JAS.3.2`).
+  - British abbreviations such as `Pss`, `Cant`, `S. of S.`, and `Philem`.
+- Apocryphal and deuterocanonical books (`Ecclus.`, `Sir.`, `Wisd.`, `Tob.`, `I Macc.`, `Bar.` …) are outside the 66-book canon and resolve to `null`, instead of fuzzy-matching a canonical book such as Ecclesiastes.
 - Input normalization handles full-width punctuation, Unicode dash variants, invisible characters, and flexible whitespace.
 - Paragraph data covers all 66 books and is bundled in the package (zero network calls at runtime).

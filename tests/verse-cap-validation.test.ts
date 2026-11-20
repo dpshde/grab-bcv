@@ -36,11 +36,11 @@ describe("verse and chapter caps", () => {
   });
 
   it("rejects chapter overflow in natural refs", () => {
-    expect(() => parsePassage("Jude 2")).toThrowError("Jude has 1 chapter.");
+    expect(() => parsePassage("Jude 2:1")).toThrowError("Jude has 1 chapter.");
   });
 
   it("attaches structured details for chapter overflow", () => {
-    const result = tryParsePassage("Jude 2");
+    const result = tryParsePassage("Jude 2:1");
 
     expect(result.ok).toBe(false);
     if (!result.ok) {
