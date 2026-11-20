@@ -30,6 +30,12 @@ describe("British-style references", () => {
     expect(find(`(${input})`)).toEqual([canonical]);
   });
 
+  it("keeps a short alias that also starts another book on that book's chapter", () => {
+    // "Jud" is a Jude alias, but "Jud 5" has always meant Judges 5.
+    expect(parsePassage("Jud 5").canonical).toBe("JDG.5");
+    expect(find("(Jud 5)")).toEqual(["JDG.5"]);
+  });
+
   it("keeps verse caps for single-chapter books", () => {
     expect(() => parsePassage("Jude 30")).toThrowError("Jude 1 has 25 verses.");
     expect(parsePassage("Jude 1").canonical).toBe("JUD.1");

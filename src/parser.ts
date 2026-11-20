@@ -290,7 +290,13 @@ function createNaturalPassagePart(bookRaw: string, chapterRaw: string, verseRaw?
   }
 
   // Single-chapter books are cited by verse alone: "Jude 3", "II John 12", "Philem. 10".
-  if (!verseRaw && chapter > 1 && getMaxChapter(primaryBook) === 1) {
+  // A short alias that also starts another book keeps meaning that book's chapter ("Jud 5" = Judges 5).
+  if (
+    !verseRaw &&
+    chapter > 1 &&
+    getMaxChapter(primaryBook) === 1 &&
+    !resolveChapterFallbackBookAlias(bookRaw, chapter, primaryBook)
+  ) {
     return createNaturalPassagePart(bookRaw, "1", chapterRaw);
   }
 
