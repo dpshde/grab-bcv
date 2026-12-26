@@ -5,8 +5,6 @@ on:
     branches:
       - master
       - main
-    tags:
-      - "v*"
     paths:
       - "src/**"
       - "blood/lib/**"
@@ -21,7 +19,7 @@ permissions:
   id-token: write
 
 concurrency:
-  group: publish-${{ github.ref }}
+  group: publish-npm
   cancel-in-progress: false
 
 jobs:

@@ -1,8 +1,8 @@
 # grab-bcv
 
-A TypeScript library for parsing, normalizing, and routing Bible passage references. Turn messy user input, app share payloads, and Bible app URLs into clean, canonical references your app can act on.
+A library for parsing, normalizing, and routing Bible passage references — dual-hosted in **TypeScript (npm)** and **Blood (`grab_bcv`)** in strict zero-drift lockstep. Turn messy user input, app share payloads, and Bible app URLs into clean, canonical references your app can act on.
 
-**Zero runtime dependencies. Dual ESM/CJS. Full type declarations.**
+**Zero runtime dependencies. Dual ESM/CJS + full `.d.ts` declarations. Zero-capability (`caps: []`), zero-`std.Unsafe` Blood library + 0-import WASM.**
 
 ## Who is this for?
 
@@ -50,7 +50,19 @@ pub fn example() {
 }
 ```
 
-See [blood/BENCHMARK_REPORT.md](./blood/BENCHMARK_REPORT.md) for parity methodology, zero-alloc proofs, and TypeScript vs. Blood WASM/ARM64 benchmarks.
+See [blood/BENCHMARK_REPORT.md](./blood/BENCHMARK_REPORT.md) for parity methodology, zero-alloc proofs, and full benchmarks.
+
+### TypeScript vs. Blood: which one should I use?
+
+Both implementations are locked to the exact same version and verified on every commit against **94,795 differential parity assertions (0 divergences)** — canonicals, display labels, cap error details, share URLs, autocomplete order, and paragraph-aware context selections match across both. Pick based on your runtime and workload:
+
+| If you are building… | Use | Why |
+|---|---|---|
+| **Web app, React/Next/Svelte/Vue, or standard Node/Bun service** (interactive single-ref parsing, autocomplete, share intents) | **TypeScript (`grab-bcv`)** | Smallest over-the-wire bundle (**31.4 KB** brotli full, or even smaller with sub-path imports like `grab-bcv/parse`), zero WASM loader setup, and ~3 µs/call is already instant for UI input. |
+| **Native CLI, desktop, iOS/Android app (Swift/C/Go/Rust via `libgrab_bcv.a` + `grab_bcv.h`), or Blood app** | **Blood (`grab_bcv`)** | No JS runtime required. **294–358 KB** standalone native binary, **1.67 MB** peak RAM (26–71× less than Node/Bun), **11 ms** cold 30k-ref batch (**19–21× faster**), `caps: []`, zero `std.Unsafe`. |
+| **High-throughput corpus indexing, bulk prose extraction, fuzzy typo workloads, or 0-import edge WASM (Cloudflare Workers)** | **Blood (`grab_bcv` / WASM)** | **7–12× faster in 0-import WASM** (`259–322 KB` raw, `0` host imports, `<1.5 ms` compile) and **14–25× faster native ARM64**, with **0 heap allocations** on hot parsing (`48 ns` OSIS, `275 ns` natural). |
+
+**Rule of thumb:** default to **TypeScript** for JS/TS apps (mature ecosystem, smallest HTTP transfer, zero glue); reach for **Blood** when you need native/FFI embedding without a JS runtime, tight memory budgets, or bulk parsing throughput (note: Blood itself is pre-`1.0`, `0.0.x`).
 
 ## The five things you'll reach for
 
@@ -432,7 +444,7 @@ Node.js 18+ required. Zero runtime dependencies. Dual ESM/CJS output with full T
 
 ## Publishing
 
-Push to `main` (or tag `v<version>`) and the Publish workflow auto-publishes to npm with OIDC provenance. No `NPM_TOKEN` secret needed.
+Bump `package.json`, `package.blood`, and `blood/cabi/package.blood` to the same version, push to `main` (the Publish workflow runs the TypeScript + Blood zero-drift gate and auto-publishes to npm with OIDC provenance — no `NPM_TOKEN` secret needed), and push the matching `v<version>` Git tag for Blood consumers.
 
 For local publishing:
 
