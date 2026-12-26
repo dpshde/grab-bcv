@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -125,8 +125,18 @@ function publishToNpm() {
   return result.status ?? 1;
 }
 
+function syncBloodManifestVersions(version) {
+  for (const manifestPath of ["package.blood", "blood/cabi/package.blood"]) {
+    if (!existsSync(manifestPath)) continue;
+    const content = readFileSync(manifestPath, "utf8");
+    const updated = content.replace(/version:\s*"[^"]+"/, `version: "${version}"`);
+    writeFileSync(manifestPath, updated);
+  }
+}
+
 function revertVersion(version) {
   run("npm", ["version", version, "--no-git-tag-version", "--allow-same-version"]);
+  syncBloodManifestVersions(version);
 }
 
 function main() {
@@ -141,6 +151,7 @@ function main() {
 
   if (publishedVersionBefore === localVersionBefore) {
     run("npm", ["version", "patch", "--no-git-tag-version"]);
+    syncBloodManifestVersions(readPackageJson().version);
     bumped = true;
   }
 

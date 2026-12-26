@@ -1,0 +1,103 @@
+/// Zero-allocation slice writer primitives (`SlicePos`, canonical OSIS writer).
+/// Zero `std.Unsafe`, zero heap allocations.
+namespace grab_bcv
+
+@derive(Copy)
+pub struct SlicePos {
+    pub pos: u64,
+    pub overflow: bool,
+}
+
+@inline
+pub fn slice_pos_new() -> SlicePos {
+    SlicePos { pos: 0, overflow: false }
+}
+
+@inline
+pub fn out_byte(mut dst: [u8], mut w: SlicePos, b: u8) {
+    if w.pos < dst.len() {
+        dst[w.pos] = b
+        w.pos += 1
+    } else {
+        w.overflow = true
+    }
+}
+
+@inline
+pub fn out_bytes(mut dst: [u8], mut w: SlicePos, xs: [u8]) {
+    let n = xs.len()
+    if n == 0 { return }
+    if w.pos <= dst.len() && n <= dst.len() - w.pos {
+        let _ = std.slice.copy_bytes(mut dst[w.pos..w.pos + n], xs)
+        w.pos += n
+    } else {
+        w.overflow = true
+    }
+}
+
+@inline
+pub fn out_str(mut dst: [u8], mut w: SlicePos, s: str) {
+    let b: [u8] = s
+    out_bytes(mut dst, mut w, b)
+}
+
+@inline
+pub fn out_u64(mut dst: [u8], mut w: SlicePos, v: u64) {
+    if w.overflow { return }
+    let end = std.text.write_decimal(mut dst, w.pos, v)
+    if end > dst.len() {
+        w.overflow = true
+    } else {
+        w.pos = end
+    }
+}
+
+@inline
+pub fn out_canonical_part(mut dst: [u8], mut w: SlicePos, part: PassagePart) {
+    out_str(mut dst, mut w, OSIS_BOOK_CODES[part.book.to_u64()])
+    out_byte(mut dst, mut w, 46u8)
+    out_u64(mut dst, mut w, part.chapter.to_u64())
+    if part.verse > 0u16 {
+        out_byte(mut dst, mut w, 46u8)
+        out_u64(mut dst, mut w, part.verse.to_u64())
+    }
+}
+
+@inline
+pub fn out_canonical(mut dst: [u8], mut w: SlicePos, p: ParsedPassage) {
+    match p.range_type {
+        .Single => {
+            out_str(mut dst, mut w, OSIS_BOOK_CODES[p.start.book.to_u64()])
+            out_byte(mut dst, mut w, 46u8)
+            out_u64(mut dst, mut w, p.start.chapter.to_u64())
+            out_byte(mut dst, mut w, 46u8)
+            out_u64(mut dst, mut w, p.start.verse.to_u64())
+        }
+        .Chapter => {
+            out_str(mut dst, mut w, OSIS_BOOK_CODES[p.start.book.to_u64()])
+            out_byte(mut dst, mut w, 46u8)
+            out_u64(mut dst, mut w, p.start.chapter.to_u64())
+        }
+        .SameChapter => {
+            out_str(mut dst, mut w, OSIS_BOOK_CODES[p.start.book.to_u64()])
+            out_byte(mut dst, mut w, 46u8)
+            out_u64(mut dst, mut w, p.start.chapter.to_u64())
+            out_byte(mut dst, mut w, 46u8)
+            out_u64(mut dst, mut w, p.start.verse.to_u64())
+            out_byte(mut dst, mut w, 45u8)
+            out_u64(mut dst, mut w, p.end.verse.to_u64())
+        }
+        .ChapterRange => {
+            out_str(mut dst, mut w, OSIS_BOOK_CODES[p.start.book.to_u64()])
+            out_byte(mut dst, mut w, 46u8)
+            out_u64(mut dst, mut w, p.start.chapter.to_u64())
+            out_byte(mut dst, mut w, 45u8)
+            out_u64(mut dst, mut w, p.end.chapter.to_u64())
+        }
+        .CrossReference => {
+            out_canonical_part(mut dst, mut w, p.start)
+            out_byte(mut dst, mut w, 45u8)
+            out_canonical_part(mut dst, mut w, p.end)
+        }
+    }
+}

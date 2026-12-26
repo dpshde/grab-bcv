@@ -10,9 +10,9 @@ Guidance for working inside the standalone `grab-bcv` repository.
 
 ## Architecture Snapshot
 
-- Self-contained TypeScript parser/normalizer with no runtime dependencies.
-- Produces dual ESM/CJS + type declarations via `tsup`.
-- Public API surface is re-exported from `src/index.ts`.
+- Dual-hosted TypeScript + pure-Blood (`package.blood` -> `blood/lib/`, `caps: []`, zero `std.Unsafe`, zero deps) in strict zero-drift lockstep.
+- TypeScript produces dual ESM/CJS + type declarations via `tsup`; public API surface is re-exported from `src/index.ts`.
+- Blood library lives in `blood/lib/` (`namespace grab_bcv`); C-ABI / 0-import WASM / CLI harness lives in `blood/cabi/` (`namespace grab_bcv_cabi`).
 
 ## Source Modules
 
@@ -62,14 +62,17 @@ Guidance for working inside the standalone `grab-bcv` repository.
 - Typecheck: `pnpm run typecheck`
 - Tests: `pnpm run test`
 - Full validation: `pnpm run check` (typecheck + tests)
+- Blood zero-drift lockstep & parity gate: `pnpm run check:blood` (version sync + table drift + `blood check`/`lint`/`test`/fuzz + exhaustive TS-vs-Blood WASM parity)
+- Regenerate Blood static tables: `node blood/scripts/gen-tables.mjs`
 - Publish (explicit request only): `pnpm run deploy:npm`
 
 ## Version Control Rules
 
 - Preserve exported API stability unless breaking changes are explicitly requested.
-- For behavior changes, add or update tests in the same change.
-- Bump `package.json` version before publishing a release.
-- The `index.ts` barrel is the source of truth for the public API. Do not export new functions without documenting them in `README.md`.
+- For behavior changes, update BOTH TypeScript (`src/`) and Blood (`blood/lib/`) and add/update tests in the same change.
+- Keep `package.json`, `package.blood`, and `blood/cabi/package.blood` on the exact same version before releasing (`scripts/check-blood-sync.mjs` enforces this).
+- Regenerate `blood/lib/book_tables.blood` and `blood/lib/para_data.blood` (`node blood/scripts/gen-tables.mjs`) whenever book metadata, aliases, or `src/para-data.json` change.
+- The `index.ts` barrel is the source of truth for the public TS API (`blood/lib/lib.blood` mirrors it for Blood). Do not export new functions without documenting them in `README.md`.
 
 ## Deploy and Release Guidance
 
@@ -80,7 +83,7 @@ Guidance for working inside the standalone `grab-bcv` repository.
 
 ## Done Checklist
 
-- Run `pnpm run check`.
-- Confirm public API compatibility for parser changes.
+- Run `pnpm run check` and `pnpm run check:blood`.
+- Confirm public API compatibility for parser changes across both TS and Blood.
 - Update `README.md` API section if exports change.
 - Add or update tests for any behavior change.

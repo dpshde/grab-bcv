@@ -1,0 +1,426 @@
+/// Book metadata lookup, exact + fuzzy Damerau-Levenshtein alias resolution,
+/// numbered-book prefix preservation, and apocryphal/deuterocanonical exclusion.
+/// 100% zero-allocation on the hot path and zero `std.Unsafe`.
+namespace grab_bcv
+
+@inline
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    std.bytes.cmp(a, b) is .Equal
+}
+
+@inline
+pub fn bytes_starts_with(haystack: [u8], prefix: [u8]) -> bool {
+    if prefix.len() > haystack.len() {
+        return false
+    }
+    std.bytes.cmp(haystack[0..prefix.len()], prefix) is .Equal
+}
+
+@inline
+pub fn bytes_eq_ignore_ascii_case(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if to_ascii_lower(a[i]) != to_ascii_lower(b[i]) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+@inline
+pub fn char_bucket(b: u8) -> Option<u64> {
+    if b >= 48u8 && b <= 57u8 {
+        return .Some((b - 48u8).to_u64())
+    }
+    if b >= 97u8 && b <= 122u8 {
+        return .Some(10u64 + (b - 97u8).to_u64())
+    }
+    .None
+}
+
+/// Binary searches `OSIS_SORTED_CODES` (case-sensitive, exact 3-char OSIS code).
+pub fn osis_code_to_book_bytes(code: [u8]) -> Option<BookIdx> {
+    if code.len() != 3 {
+        return .None
+    }
+    let lo: u64 = 0
+    let hi: u64 = 66
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let target: [u8] = OSIS_SORTED_CODES[mid]
+        match std.bytes.cmp(code, target) {
+            .Equal => return .Some(BookIdx(OSIS_SORTED_BOOKS[mid]))
+            .Less => hi = mid
+            .Greater => lo = mid + 1
+        }
+    }
+    .None
+}
+
+pub fn is_osis_book_code(code: [u8]) -> bool {
+    osis_code_to_book_bytes(code).is_some()
+}
+
+@inline
+pub fn get_book_order(book: BookIdx) -> u64 {
+    book.to_u64()
+}
+
+@inline
+pub fn get_chapter_count(book: BookIdx) -> u16 {
+    BOOK_CHAPTER_COUNTS[book.to_u64()].to_u16()
+}
+
+@inline
+pub fn get_max_chapter(book: BookIdx) -> u16 {
+    get_chapter_count(book)
+}
+
+pub fn get_verse_count(book: BookIdx, chapter: i64) -> Option<u16> {
+    let b = book.to_u64()
+    if chapter <= 0 || chapter > BOOK_CHAPTER_COUNTS[b].to_i64() {
+        return .None
+    }
+    let off = BOOK_CHAPTER_OFFSETS[b].to_u64() + (chapter - 1).to_u64()
+    .Some(CHAPTER_VERSE_COUNTS[off].to_u16())
+}
+
+@inline
+pub fn get_max_verse(book: BookIdx, chapter: i64) -> Option<u16> {
+    get_verse_count(book, chapter)
+}
+
+/// Writes lowercase ASCII `[a-z0-9]` characters from `input` into `dst`.
+/// Returns `(len, overflowed)`.
+pub fn to_alias_key_into(input: [u8], mut dst: [u8]) -> (u64, bool) {
+    let w: u64 = 0
+    let i: u64 = 0
+    while i < input.len() {
+        let b = to_ascii_lower(input[i])
+        if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
+            if w >= dst.len() {
+                return (w, true)
+            }
+            dst[w] = b
+            w += 1
+        }
+        i += 1
+    }
+    (w, false)
+}
+
+pub fn lookup_exact_alias(key: [u8]) -> Option<BookIdx> {
+    if key.is_empty() {
+        return .None
+    }
+    let .Some(bucket) = char_bucket(key[0]) else { return .None }
+    let lo = ALIAS_BUCKET_OFFSETS[bucket].to_u64()
+    let hi = ALIAS_BUCKET_OFFSETS[bucket + 1].to_u64()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let target: [u8] = ALIAS_KEYS[mid]
+        match std.bytes.cmp(key, target) {
+            .Equal => return .Some(BookIdx(ALIAS_BOOKS[mid]))
+            .Less => hi = mid
+            .Greater => lo = mid + 1
+        }
+    }
+    .None
+}
+
+fn lookup_non_canonical_key(key: [u8]) -> bool {
+    if key.is_empty() {
+        return false
+    }
+    let lo: u64 = 0
+    let hi: u64 = NON_CANONICAL_KEYS.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let target: [u8] = NON_CANONICAL_KEYS[mid]
+        match std.bytes.cmp(key, target) {
+            .Equal => return true
+            .Less => hi = mid
+            .Greater => lo = mid + 1
+        }
+    }
+    false
+}
+
+/// Exact parity with `isNonCanonicalBookAlias`: strips leading `(?:iii|ii|iv|i)(?=[a-z]{3,})`.
+pub fn is_non_canonical_key(key: [u8]) -> bool {
+    if lookup_non_canonical_key(key) {
+        return true
+    }
+    let strip_len: u64 = 0
+    if key.len() >= 6 && key[0] == 105u8 && key[1] == 105u8 && key[2] == 105u8 {
+        if is_ascii_lower(key[3]) && is_ascii_lower(key[4]) && is_ascii_lower(key[5]) {
+            strip_len = 3
+        }
+    } else if key.len() >= 5 && key[0] == 105u8 && (key[1] == 105u8 || key[1] == 118u8) {
+        if is_ascii_lower(key[2]) && is_ascii_lower(key[3]) && is_ascii_lower(key[4]) {
+            strip_len = 2
+        }
+    } else if key.len() >= 4 && key[0] == 105u8 {
+        if is_ascii_lower(key[1]) && is_ascii_lower(key[2]) && is_ascii_lower(key[3]) {
+            strip_len = 1
+        }
+    }
+    if strip_len > 0 {
+        return lookup_non_canonical_key(key[strip_len..key.len()])
+    }
+    false
+}
+
+fn numbered_prefix_id(key: [u8]) -> u8 {
+    if bytes_starts_with(key, "second") { return 1u8 }
+    if bytes_starts_with(key, "first") { return 2u8 }
+    if bytes_starts_with(key, "third") { return 3u8 }
+    if bytes_starts_with(key, "1st") { return 4u8 }
+    if bytes_starts_with(key, "2nd") { return 5u8 }
+    if bytes_starts_with(key, "3rd") { return 6u8 }
+    if bytes_starts_with(key, "iii") { return 7u8 }
+    if bytes_starts_with(key, "ii") { return 8u8 }
+    if key.len() >= 1 {
+        let b0 = key[0]
+        if b0 == 49u8 { return 9u8 }
+        if b0 == 50u8 { return 10u8 }
+        if b0 == 51u8 { return 11u8 }
+        if b0 == 105u8 { return 12u8 }
+    }
+    0u8
+}
+
+fn is_alias_fuzzy_eligible(key: [u8]) -> bool {
+    if key.len() < 4 {
+        return false
+    }
+    let i: u64 = 0
+    while i < key.len() {
+        if is_ascii_lower(key[i]) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+@inline
+fn get_max_fuzzy_distance(a_len: u64, b_len: u64) -> u8 {
+    let m = if a_len > b_len { a_len } else { b_len }
+    if m <= 4 { return 1u8 }
+    if m <= 7 { return 2u8 }
+    3u8
+}
+
+/// Optimal string alignment (restricted Damerau-Levenshtein) distance using stack arrays (0 allocs).
+/// Caller guarantees `b.len() <= 31`.
+fn alias_edit_distance(a: [u8], b: [u8]) -> u8 {
+    let a_len = a.len()
+    let b_len = b.len()
+    if a_len == 0 { return b_len.to_u8() }
+    if b_len == 0 { return a_len.to_u8() }
+
+    let two_back: [u8; 32] = [0u8; 32]
+    let prev_row: [u8; 32] = [0u8; 32]
+    let next_row: [u8; 32] = [0u8; 32]
+
+    let j: u64 = 0
+    while j <= b_len {
+        prev_row[j] = j.to_u8()
+        j += 1
+    }
+
+    let i: u64 = 1
+    while i <= a_len {
+        next_row[0] = i.to_u8()
+        let a_char = a[i - 1]
+        let jj: u64 = 1
+        while jj <= b_len {
+            let cost: u8 = if a_char == b[jj - 1] { 0u8 } else { 1u8 }
+            let del = prev_row[jj] + 1u8
+            let ins = next_row[jj - 1] + 1u8
+            let sub = prev_row[jj - 1] + cost
+            let best = if del < ins { del } else { ins }
+            if sub < best { best = sub }
+            if i > 1 && jj > 1 && a_char == b[jj - 2] && a[i - 2] == b[jj - 1] {
+                let trans = two_back[jj - 2] + 1u8
+                if trans < best { best = trans }
+            }
+            next_row[jj] = best
+            jj += 1
+        }
+        let k: u64 = 0
+        while k <= b_len {
+            two_back[k] = prev_row[k]
+            prev_row[k] = next_row[k]
+            k += 1
+        }
+        i += 1
+    }
+    prev_row[b_len]
+}
+
+fn resolve_fuzzy_book_alias(key: [u8]) -> Option<BookIdx> {
+    if !is_alias_fuzzy_eligible(key) || key.len() > 28 {
+        return .None
+    }
+    let .Some(bucket) = char_bucket(key[0]) else { return .None }
+    let key_pid = numbered_prefix_id(key)
+    let lo = FUZZY_BUCKET_OFFSETS[bucket].to_u64()
+    let hi = FUZZY_BUCKET_OFFSETS[bucket + 1].to_u64()
+
+    let best_dist: [u8; 66] = [255u8; 66]
+    let best_delta: [u8; 66] = [255u8; 66]
+    let any_hit = false
+
+    let idx = lo
+    while idx < hi {
+        if FUZZY_PREFIX_IDS[idx] == key_pid {
+            let cand: [u8] = FUZZY_KEYS[idx]
+            let max_len = if key.len() > cand.len() { key.len() } else { cand.len() }
+            let max_dist = get_max_fuzzy_distance(key.len(), cand.len())
+            let len_delta = if key.len() >= cand.len() {
+                (key.len() - cand.len()).to_u8()
+            } else {
+                (cand.len() - key.len()).to_u8()
+            }
+            if len_delta <= max_dist {
+                let dist = alias_edit_distance(key, cand)
+                if dist <= max_dist && (dist.to_f64() / max_len.to_f64()) <= 0.34 {
+                    let b = FUZZY_BOOKS[idx].to_u64()
+                    if dist < best_dist[b] || (dist == best_dist[b] && len_delta < best_delta[b]) {
+                        best_dist[b] = dist
+                        best_delta[b] = len_delta
+                        any_hit = true
+                    }
+                }
+            }
+        }
+        idx += 1
+    }
+
+    if !any_hit {
+        return .None
+    }
+
+    let win_book: u8 = 0u8
+    let win_dist: u8 = 255u8
+    let win_delta: u8 = 255u8
+    let tied = false
+
+    let b: u64 = 0
+    while b < 66 {
+        let d = best_dist[b]
+        if d != 255u8 {
+            let ld = best_delta[b]
+            if d < win_dist || (d == win_dist && ld < win_delta) {
+                win_book = b.to_u8()
+                win_dist = d
+                win_delta = ld
+                tied = false
+            } else if d == win_dist && ld == win_delta {
+                tied = true
+            }
+        }
+        b += 1
+    }
+
+    if win_dist == 255u8 || tied {
+        return .None
+    }
+    .Some(BookIdx(win_book))
+}
+
+/// Checks whether `prefix` (already lowercase ASCII) is an ordinal word/digit/Roman prefix
+/// and returns its digit byte `'1'`, `'2'`, or `'3'`.
+fn ordinal_byte_for_prefix(prefix: [u8]) -> u8 {
+    if bytes_eq(prefix, "1") || bytes_eq(prefix, "1st") || bytes_eq(prefix, "first") || bytes_eq(prefix, "i") {
+        return 49u8
+    }
+    if bytes_eq(prefix, "2") || bytes_eq(prefix, "2nd") || bytes_eq(prefix, "second") || bytes_eq(prefix, "ii") {
+        return 50u8
+    }
+    if bytes_eq(prefix, "3") || bytes_eq(prefix, "3rd") || bytes_eq(prefix, "third") || bytes_eq(prefix, "iii") {
+        return 51u8
+    }
+    0u8
+}
+
+/// Exact parity with `resolveBookAlias(input)`:
+/// exact alias lookup -> apocrypha exclusion -> explicit ordinal fuzzy -> general fuzzy.
+pub fn resolve_book_alias(input: [u8]) -> Option<BookIdx> {
+    let key_buf: [u8; 64] = [0u8; 64]
+    let kr = to_alias_key_into(input, mut key_buf)
+    let key_len = kr.0
+    if key_len == 0 || kr.1 {
+        return .None
+    }
+    let key = key_buf[0..key_len]
+
+    if is_non_canonical_key(key) {
+        return .None
+    }
+
+    if lookup_exact_alias(key) is .Some(b) {
+        return .Some(b)
+    }
+
+    // Match trimmed input against `^([a-z0-9]+)[\s.]+(.+)$` (case-insensitive)
+    let trimmed = trim_ascii_slice(input)
+    let p_end: u64 = 0
+    while p_end < trimmed.len() && is_ascii_alnum(trimmed[p_end]) {
+        p_end += 1
+    }
+    if p_end > 0 && p_end < trimmed.len() {
+        let sep_end = p_end
+        while sep_end < trimmed.len() && (is_ascii_space(trimmed[sep_end]) || trimmed[sep_end] == 46u8) {
+            sep_end += 1
+        }
+        if sep_end > p_end && sep_end < trimmed.len() && p_end <= 16 {
+            let p_low: [u8; 16] = [0u8; 16]
+            let j: u64 = 0
+            while j < p_end {
+                p_low[j] = to_ascii_lower(trimmed[j])
+                j += 1
+            }
+            let ord = ordinal_byte_for_prefix(p_low[0..p_end])
+            if ord != 0u8 {
+                let tail_buf: [u8; 64] = [0u8; 64]
+                tail_buf[0] = ord
+                let tr = to_alias_key_into(trimmed[sep_end..trimmed.len()], mut tail_buf[1..64])
+                if tr.1 {
+                    return .None
+                }
+                return resolve_fuzzy_book_alias(tail_buf[0..1 + tr.0])
+            }
+        }
+    }
+
+    resolve_fuzzy_book_alias(key)
+}
+
+/// Binary searches `EW_SLUGS` for Enduring Word URL slugs (e.g., `"song-of-solomon"`, `"psalm"`).
+pub fn lookup_enduring_word_slug(slug: [u8]) -> Option<BookIdx> {
+    if slug.is_empty() {
+        return .None
+    }
+    let lo: u64 = 0
+    let hi: u64 = 66
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let target: [u8] = EW_SLUGS[mid]
+        match std.bytes.cmp(slug, target) {
+            .Equal => return .Some(BookIdx(EW_BOOKS[mid]))
+            .Less => hi = mid
+            .Greater => lo = mid + 1
+        }
+    }
+    .None
+}

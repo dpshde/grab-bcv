@@ -1,0 +1,645 @@
+/// Paragraph-aware verse context expansion (`src/verse-context-expansion.ts`).
+/// Directly queries compact static `para_data` tables with zero JSON/Map overhead
+/// while also supporting custom per-verse style overrides.
+namespace grab_bcv
+
+@derive(Copy, Eq)
+pub struct VerseRef {
+    pub book: BookIdx,
+    pub chapter: u16,
+    pub verse: u16,
+}
+
+@derive(Copy, Eq)
+pub enum ParagraphStyle {
+    None,
+    // Prose
+    P, M, Mi, Pc, Pmo, Pmc, Pmr,
+    // Indented paragraphs
+    Pi, Pi1, Pi2, Pi3,
+    // Poetry
+    Q, Q1, Q2, Q3, Q4,
+    // Poetry centering/speakers
+    Qc, Qr, D, Sp,
+    // Lists
+    Li, Li1, Li2, Li3, Li4,
+    // Breaks
+    B, Nb,
+}
+
+pub fn para_style_from_id(id: u8) -> ParagraphStyle {
+    match id {
+        0u8 => .D
+        1u8 => .Li1
+        2u8 => .Li2
+        3u8 => .M
+        4u8 => .Q1
+        5u8 => .Q2
+        _ => .None
+    }
+}
+
+pub fn parse_para_style(s: [u8]) -> ParagraphStyle {
+    if bytes_eq(s, "p") { return .P }
+    if bytes_eq(s, "m") { return .M }
+    if bytes_eq(s, "mi") { return .Mi }
+    if bytes_eq(s, "pc") { return .Pc }
+    if bytes_eq(s, "pmo") { return .Pmo }
+    if bytes_eq(s, "pmc") { return .Pmc }
+    if bytes_eq(s, "pmr") { return .Pmr }
+    if bytes_eq(s, "pi") { return .Pi }
+    if bytes_eq(s, "pi1") { return .Pi1 }
+    if bytes_eq(s, "pi2") { return .Pi2 }
+    if bytes_eq(s, "pi3") { return .Pi3 }
+    if bytes_eq(s, "q") { return .Q }
+    if bytes_eq(s, "q1") { return .Q1 }
+    if bytes_eq(s, "q2") { return .Q2 }
+    if bytes_eq(s, "q3") { return .Q3 }
+    if bytes_eq(s, "q4") { return .Q4 }
+    if bytes_eq(s, "qc") { return .Qc }
+    if bytes_eq(s, "qr") { return .Qr }
+    if bytes_eq(s, "d") { return .D }
+    if bytes_eq(s, "sp") { return .Sp }
+    if bytes_eq(s, "li") { return .Li }
+    if bytes_eq(s, "li1") { return .Li1 }
+    if bytes_eq(s, "li2") { return .Li2 }
+    if bytes_eq(s, "li3") { return .Li3 }
+    if bytes_eq(s, "li4") { return .Li4 }
+    if bytes_eq(s, "b") { return .B }
+    if bytes_eq(s, "nb") { return .Nb }
+    .None
+}
+
+@derive(Copy)
+pub struct ContextOptions {
+    pub max_before: u64 = 3,
+    pub max_after: u64 = 3,
+    pub respect_boundaries: bool = true,
+    pub detect_poetry: bool = true,
+    pub allow_cross_chapter: bool = false,
+    pub cross_chapter_limit: u64 = 2,
+    pub respect_paragraphs: bool = true,
+    pub use_bundled_para_data: bool = false,
+}
+
+pub struct ContextSelection {
+    pub target: VerseRef,
+    pub before: Vec<VerseRef>,
+    pub after: Vec<VerseRef>,
+    pub total_verses: u64,
+}
+
+fn is_poetry_style(s: ParagraphStyle) -> bool {
+    s is .Q | .Q1 | .Q2 | .Q3 | .Q4 | .Qc | .Qr | .D | .Sp
+}
+
+fn is_indented_para(s: ParagraphStyle) -> bool {
+    s is .Pi | .Pi1 | .Pi2 | .Pi3
+}
+
+fn is_prose_style(s: ParagraphStyle) -> bool {
+    s is .P | .M | .Mi | .Pc | .Pmo | .Pmc | .Pmr
+}
+
+fn is_list_style(s: ParagraphStyle) -> bool {
+    s is .Li | .Li1 | .Li2 | .Li3 | .Li4
+}
+
+fn same_discourse_unit(s1: ParagraphStyle, s2: ParagraphStyle) -> bool {
+    if s1 is .None || s2 is .None { return false }
+    if is_poetry_style(s1) && is_poetry_style(s2) { return true }
+    if is_indented_para(s1) && is_indented_para(s2) { return true }
+    if is_prose_style(s1) && is_prose_style(s2) { return true }
+    if s1 == s2 { return true }
+    if is_list_style(s1) && is_list_style(s2) { return true }
+    false
+}
+
+fn get_previous_verse(v: VerseRef) -> Option<VerseRef> {
+    if v.verse > 1u16 {
+        return .Some(VerseRef { book: v.book, chapter: v.chapter, verse: v.verse - 1u16 })
+    }
+    if v.chapter > 1u16 {
+        let prev_ch = v.chapter - 1u16
+        if get_max_verse(v.book, prev_ch.to_i64()) is .Some(last_v) {
+            return .Some(VerseRef { book: v.book, chapter: prev_ch, verse: last_v })
+        }
+    }
+    let ord = v.book.to_u64()
+    if ord == 0 {
+        return .None
+    }
+    let prev_book = BookIdx((ord - 1).to_u8())
+    let last_ch = get_chapter_count(prev_book)
+    let last_v = get_max_verse(prev_book, last_ch.to_i64()) ?? 1u16
+    .Some(VerseRef { book: prev_book, chapter: last_ch, verse: last_v })
+}
+
+fn get_next_verse(v: VerseRef) -> Option<VerseRef> {
+    let .Some(max_v) = get_max_verse(v.book, v.chapter.to_i64()) else { return .None }
+    if v.verse < max_v {
+        return .Some(VerseRef { book: v.book, chapter: v.chapter, verse: v.verse + 1u16 })
+    }
+    let ch_count = get_chapter_count(v.book)
+    if v.chapter < ch_count {
+        return .Some(VerseRef { book: v.book, chapter: v.chapter + 1u16, verse: 1u16 })
+    }
+    let ord = v.book.to_u64()
+    if ord + 1 >= 66 {
+        return .None
+    }
+    .Some(VerseRef { book: BookIdx((ord + 1).to_u8()), chapter: 1u16, verse: 1u16 })
+}
+
+/// Binary searches the chapter's paragraph entries in `PARA_VERSES` for an explicit marker at `v`.
+fn lookup_bundled_para_style(v: VerseRef) -> ParagraphStyle {
+    let .Some(rng) = get_paragraph_range(v.book, v.chapter) else { return .None }
+    let lo = rng.0
+    let hi = rng.1
+    let target_v = v.verse.to_u8()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let mv = PARA_VERSES[mid]
+        if mv == target_v {
+            return para_style_from_id(PARA_STYLES[mid])
+        } else if mv < target_v {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+fn find_bundled_para_style(v: VerseRef) -> ParagraphStyle {
+    let explicit = lookup_bundled_para_style(v)
+    if !(explicit is .None) { return explicit }
+    let cur = v
+    let step: u64 = 0
+    while step < 20 {
+        let .Some(prev) = get_previous_verse(cur) else { break }
+        if prev.chapter != v.chapter || prev.book != v.book { break }
+        let ps = lookup_bundled_para_style(prev)
+        if !(ps is .None) { return ps }
+        cur = prev
+        step += 1
+    }
+    .None
+}
+
+priv fn collect_verses_para_aware_bundled(
+    target: VerseRef,
+    count: u64,
+    is_before: bool,
+    respect_boundaries: bool,
+    allow_cross_chapter: bool,
+    cross_chapter_limit: u64,
+) -> Vec<VerseRef> {
+    let res: Vec<VerseRef> = Vec.with_capacity<VerseRef>(count)
+    let cur = target
+    let cross_count: u64 = 0
+    let target_style = find_bundled_para_style(target)
+
+    while res.len() < count {
+        let next_opt = if is_before { get_previous_verse(cur) } else { get_next_verse(cur) }
+        let .Some(nv) = next_opt else { break }
+
+        if nv.chapter != cur.chapter || nv.book != cur.book {
+            if respect_boundaries && !allow_cross_chapter { break }
+            if allow_cross_chapter && cross_count >= cross_chapter_limit { break }
+            cross_count += 1
+        }
+
+        let next_explicit = lookup_bundled_para_style(nv)
+        if !(next_explicit is .None) {
+            if !is_before {
+                if !(target_style is .None) {
+                    if !same_discourse_unit(target_style, next_explicit) {
+                        break
+                    }
+                    if !is_poetry_style(target_style) && !is_indented_para(target_style) {
+                        break
+                    }
+                } else {
+                    break
+                }
+            } else {
+                res.push(nv)
+                break
+            }
+        }
+
+        let next_eff = find_bundled_para_style(nv)
+        if !(target_style is .None) && !(next_eff is .None) && !same_discourse_unit(target_style, next_eff) {
+            break
+        }
+
+        res.push(nv)
+        cur = nv
+    }
+
+    if is_before {
+        res.reverse()
+    }
+    res
+}
+
+priv fn collect_verses_by_count(
+    target: VerseRef,
+    count: u64,
+    is_before: bool,
+    respect_boundaries: bool,
+    allow_cross_chapter: bool,
+    cross_chapter_limit: u64,
+) -> Vec<VerseRef> {
+    let res: Vec<VerseRef> = Vec.with_capacity<VerseRef>(count)
+    let cur = target
+    let cross_count: u64 = 0
+
+    while res.len() < count {
+        let next_opt = if is_before { get_previous_verse(cur) } else { get_next_verse(cur) }
+        let .Some(nv) = next_opt else { break }
+
+        if nv.chapter != cur.chapter || nv.book != cur.book {
+            if respect_boundaries && !allow_cross_chapter { break }
+            if allow_cross_chapter && cross_count >= cross_chapter_limit { break }
+            cross_count += 1
+        }
+
+        res.push(nv)
+        cur = nv
+    }
+
+    if is_before {
+        res.reverse()
+    }
+    res
+}
+
+@derive(Copy, Eq)
+enum PassageGenre {
+    Poetry,
+    Narrative,
+    Epistle,
+    Teaching,
+}
+
+fn detect_passage_type(v: VerseRef) -> PassageGenre {
+    let b = v.book.to_u64()
+    // JOB=17, PSA=18, PRO=19, ECC=20, SNG=21, LAM=24
+    if b == 17 || b == 18 || b == 19 || b == 20 || b == 21 || b == 24 {
+        return .Poetry
+    }
+    // Prophetic books: ISA(22)..MAL(38)
+    if b >= 22 && b <= 38 {
+        return .Poetry
+    }
+    // Epistles: ROM(44)..JUD(64)
+    if b >= 44 && b <= 64 {
+        return .Epistle
+    }
+    // Gospels: MAT(39), MRK(40), LUK(41), JHN(42)
+    if b == 39 && v.chapter >= 5u16 && v.chapter <= 7u16 {
+        return .Teaching
+    }
+    if b == 41 && v.chapter >= 6u16 && v.chapter <= 7u16 {
+        return .Teaching
+    }
+    if b == 42 && v.chapter >= 13u16 && v.chapter <= 17u16 {
+        return .Teaching
+    }
+    .Narrative
+}
+
+fn default_context_size(g: PassageGenre) -> (u64, u64) {
+    match g {
+        .Poetry => (4u64, 4u64)
+        .Teaching => (3u64, 4u64)
+        .Epistle => (3u64, 3u64)
+        .Narrative => (2u64, 3u64)
+    }
+}
+
+pub fn get_verse_context(p: ParsedPassage, opts: ContextOptions) -> Option<ContextSelection> {
+    if p.start.verse == 0u16 {
+        return .None
+    }
+    let target = VerseRef { book: p.start.book, chapter: p.start.chapter, verse: p.start.verse }
+    let is_single = p.end.verse == 0u16
+        || (p.start.book == p.end.book && p.start.chapter == p.end.chapter && p.start.verse == p.end.verse)
+    if !is_single {
+        return .Some(ContextSelection { target, before: [], after: [], total_verses: 1 })
+    }
+
+    if opts.use_bundled_para_data && opts.respect_paragraphs {
+        let before = collect_verses_para_aware_bundled(
+            target, opts.max_before, true,
+            opts.respect_boundaries, opts.allow_cross_chapter, opts.cross_chapter_limit
+        )
+        let after = collect_verses_para_aware_bundled(
+            target, opts.max_after, false,
+            opts.respect_boundaries, opts.allow_cross_chapter, opts.cross_chapter_limit
+        )
+        let total = 1 + before.len() + after.len()
+        return .Some(ContextSelection { target, before, after, total_verses: total })
+    }
+
+    let sizes = default_context_size(detect_passage_type(target))
+    let max_b = if opts.max_before != 3u64 { opts.max_before } else { sizes.0 }
+    let max_a = if opts.max_after != 3u64 { opts.max_after } else { sizes.1 }
+    let before = collect_verses_by_count(
+        target, max_b, true,
+        opts.respect_boundaries, opts.allow_cross_chapter, opts.cross_chapter_limit
+    )
+    let after = collect_verses_by_count(
+        target, max_a, false,
+        opts.respect_boundaries, opts.allow_cross_chapter, opts.cross_chapter_limit
+    )
+    let total = 1 + before.len() + after.len()
+    .Some(ContextSelection { target, before, after, total_verses: total })
+}
+
+/// Packed `(book << 16) | (chapter << 8) | verse` key for custom `ParagraphStyle` maps.
+@inline
+pub fn verse_style_key(v: VerseRef) -> u32 {
+    (v.book.to_u64().to_u32() << 16)
+        | (v.chapter.to_u32() << 8)
+        | v.verse.to_u32()
+}
+
+@derive(Copy, Eq)
+pub struct VerseStyleInput {
+    pub book: BookIdx,
+    pub chapter: u16,
+    pub verse: u16,
+    pub style: ParagraphStyle,
+}
+
+/// Builds a custom `Map<u32, ParagraphStyle>` matching `createParagraphStyles`.
+pub fn create_paragraph_styles(entries: [VerseStyleInput]) -> Map<u32, ParagraphStyle> {
+    let m: Map<u32, ParagraphStyle> = Map.new<u32, ParagraphStyle>()
+    let i: u64 = 0
+    while i < entries.len() {
+        let e = entries[i]
+        if !(e.style is .None) {
+            let k = verse_style_key(VerseRef { book: e.book, chapter: e.chapter, verse: e.verse })
+            m.insert(k, e.style)
+        }
+        i += 1
+    }
+    m
+}
+
+/// Parses semicolon-delimited custom styles `"BOOK.CH.V:STYLE;..."` into a `Map<u32, ParagraphStyle>`.
+pub fn parse_paragraph_styles_spec(spec: [u8]) -> Map<u32, ParagraphStyle> {
+    let m: Map<u32, ParagraphStyle> = Map.new<u32, ParagraphStyle>()
+    let pos: u64 = 0
+    while pos < spec.len() {
+        let semi = pos
+        while semi < spec.len() && spec[semi] != 59u8 { semi += 1 }
+        let item = trim_ascii_slice(spec[pos..semi])
+        if !item.is_empty() {
+            let colon = std.bytes.find_byte(item, 0, item.len(), 58u8)
+            if colon < item.len() {
+                let ref_part = trim_ascii_slice(item[0..colon])
+                let style_part = trim_ascii_slice(item[colon + 1..item.len()])
+                let st = parse_para_style(style_part)
+                if !(st is .None) {
+                    if parse_passage_fast(ref_part) is .Ok(p) {
+                        if p.start.verse > 0u16 {
+                            let k = verse_style_key(VerseRef {
+                                book: p.start.book,
+                                chapter: p.start.chapter,
+                                verse: p.start.verse,
+                            })
+                            m.insert(k, st)
+                        }
+                    }
+                }
+            }
+        }
+        pos = if semi < spec.len() { semi + 1 } else { spec.len() }
+    }
+    m
+}
+
+priv fn lookup_custom_para_style(v: VerseRef, styles: Map<u32, ParagraphStyle>) -> ParagraphStyle {
+    match styles.lookup(verse_style_key(v)) {
+        .Some(st) => st
+        .None => .None
+    }
+}
+
+priv fn find_custom_para_style(v: VerseRef, styles: Map<u32, ParagraphStyle>) -> ParagraphStyle {
+    let explicit = lookup_custom_para_style(v, styles)
+    if !(explicit is .None) { return explicit }
+    let cur = v
+    let step: u64 = 0
+    while step < 20 {
+        let .Some(prev) = get_previous_verse(cur) else { break }
+        if prev.chapter != v.chapter || prev.book != v.book { break }
+        let ps = lookup_custom_para_style(prev, styles)
+        if !(ps is .None) { return ps }
+        cur = prev
+        step += 1
+    }
+    .None
+}
+
+priv fn collect_verses_para_aware_custom(
+    target: VerseRef,
+    count: u64,
+    is_before: bool,
+    styles: Map<u32, ParagraphStyle>,
+    respect_boundaries: bool,
+    allow_cross_chapter: bool,
+    cross_chapter_limit: u64,
+) -> Vec<VerseRef> {
+    let res: Vec<VerseRef> = Vec.with_capacity<VerseRef>(count)
+    let cur = target
+    let cross_count: u64 = 0
+    let target_style = find_custom_para_style(target, styles)
+
+    while res.len() < count {
+        let next_opt = if is_before { get_previous_verse(cur) } else { get_next_verse(cur) }
+        let .Some(nv) = next_opt else { break }
+
+        if nv.chapter != cur.chapter || nv.book != cur.book {
+            if respect_boundaries && !allow_cross_chapter { break }
+            if allow_cross_chapter && cross_count >= cross_chapter_limit { break }
+            cross_count += 1
+        }
+
+        let next_explicit = lookup_custom_para_style(nv, styles)
+        if !(next_explicit is .None) {
+            if !is_before {
+                if !(target_style is .None) {
+                    if !same_discourse_unit(target_style, next_explicit) {
+                        break
+                    }
+                    if !is_poetry_style(target_style) && !is_indented_para(target_style) {
+                        break
+                    }
+                } else {
+                    break
+                }
+            } else {
+                res.push(nv)
+                break
+            }
+        }
+
+        let next_eff = find_custom_para_style(nv, styles)
+        if !(target_style is .None) && !(next_eff is .None) && !same_discourse_unit(target_style, next_eff) {
+            break
+        }
+
+        res.push(nv)
+        cur = nv
+    }
+
+    if is_before {
+        res.reverse()
+    }
+    res
+}
+
+/// Paragraph-aware verse context using a caller-supplied `Map<u32, ParagraphStyle>`.
+/// Falls back to bundled `para_data` if `styles` is empty and `opts.use_bundled_para_data` is true,
+/// or to genre/count-based defaults otherwise.
+pub fn get_verse_context_with_styles(
+    p: ParsedPassage,
+    opts: ContextOptions,
+    styles: Map<u32, ParagraphStyle>,
+) -> Option<ContextSelection> {
+    if styles.len() == 0 || !opts.respect_paragraphs {
+        return get_verse_context(p, opts)
+    }
+    if p.start.verse == 0u16 {
+        return .None
+    }
+    let target = VerseRef { book: p.start.book, chapter: p.start.chapter, verse: p.start.verse }
+    let is_single = p.end.verse == 0u16
+        || (p.start.book == p.end.book && p.start.chapter == p.end.chapter && p.start.verse == p.end.verse)
+    if !is_single {
+        return .Some(ContextSelection { target, before: [], after: [], total_verses: 1 })
+    }
+    let before = collect_verses_para_aware_custom(
+        target, opts.max_before, true, styles,
+        opts.respect_boundaries, opts.allow_cross_chapter, opts.cross_chapter_limit
+    )
+    let after = collect_verses_para_aware_custom(
+        target, opts.max_after, false, styles,
+        opts.respect_boundaries, opts.allow_cross_chapter, opts.cross_chapter_limit
+    )
+    let total = 1 + before.len() + after.len()
+    .Some(ContextSelection { target, before, after, total_verses: total })
+}
+
+/// Formats a `ContextSelection` as `"osis"` (`display == false`) or `"display"` (`display == true`).
+pub fn format_context(ctx: ContextSelection, display: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    write_format_context(ctx, display, mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn verse_ref_less(a: VerseRef, b: VerseRef) -> bool {
+    if a.book.to_u64() != b.book.to_u64() { return a.book.to_u64() < b.book.to_u64() }
+    if a.chapter != b.chapter { return a.chapter < b.chapter }
+    a.verse < b.verse
+}
+
+/// Formats a `ContextSelection` as `"osis"` (`display == false`) or `"display"` (`display == true`).
+pub fn write_format_context(ctx: ContextSelection, display: bool, mut out: std.bytes.Bytes) {
+    let all: Vec<VerseRef> = Vec.with_capacity<VerseRef>(ctx.total_verses)
+    let i: u64 = 0
+    while i < ctx.before.len() {
+        all.push(ctx.before[i])
+        i += 1
+    }
+    all.push(ctx.target)
+    let j: u64 = 0
+    while j < ctx.after.len() {
+        all.push(ctx.after[j])
+        j += 1
+    }
+    if all.is_empty() { return }
+
+    // Sort all verses in canonical order
+    let si: u64 = 1
+    while si < all.len() {
+        let cur = all[si]
+        let sj = si
+        while sj > 0 && verse_ref_less(cur, all[sj - 1]) {
+            all[sj] = all[sj - 1]
+            sj -= 1
+        }
+        all[sj] = cur
+        si += 1
+    }
+
+    let first_range = true
+    let cur_start = all[0]
+    let cur_end = all[0]
+    let k: u64 = 1
+    while k < all.len() {
+        let v = all[k]
+        if v.book == cur_end.book && v.chapter == cur_end.chapter && v.verse == cur_end.verse + 1u16 {
+            cur_end = v
+        } else {
+            if !first_range {
+                out.push_str(if display { "; " } else { ", " })
+            }
+            write_compressed_range(cur_start, cur_end, display, mut out)
+            first_range = false
+            cur_start = v
+            cur_end = v
+        }
+        k += 1
+    }
+    if !first_range {
+        out.push_str(if display { "; " } else { ", " })
+    }
+    write_compressed_range(cur_start, cur_end, display, mut out)
+}
+
+fn write_compressed_range(s: VerseRef, e: VerseRef, display: bool, mut out: std.bytes.Bytes) {
+    if !display {
+        out.push_str(OSIS_BOOK_CODES[s.book.to_u64()])
+        out.push_byte(46u8)
+        out.push_u64(s.chapter.to_u64())
+        out.push_byte(46u8)
+        out.push_u64(s.verse.to_u64())
+        if s.book == e.book && s.chapter == e.chapter && s.verse == e.verse {
+            return
+        }
+        out.push_byte(45u8)
+        if s.book == e.book && s.chapter == e.chapter {
+            out.push_u64(e.verse.to_u64())
+        } else {
+            out.push_str(OSIS_BOOK_CODES[e.book.to_u64()])
+            out.push_byte(46u8)
+            out.push_u64(e.chapter.to_u64())
+            out.push_byte(46u8)
+            out.push_u64(e.verse.to_u64())
+        }
+        return
+    }
+
+    out.push_str(OSIS_BOOK_NAMES[s.book.to_u64()])
+    out.push_byte(32u8)
+    out.push_u64(s.chapter.to_u64())
+    out.push_byte(58u8)
+    out.push_u64(s.verse.to_u64())
+    if s.book == e.book && s.chapter == e.chapter && s.verse == e.verse {
+        return
+    }
+    out.push_byte(45u8)
+    if s.book == e.book && s.chapter == e.chapter {
+        out.push_u64(e.verse.to_u64())
+    } else {
+        out.push_u64(e.chapter.to_u64())
+        out.push_byte(58u8)
+        out.push_u64(e.verse.to_u64())
+    }
+}

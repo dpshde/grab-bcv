@@ -15,11 +15,42 @@ Anyone building an app that touches Bible references and is tired of writing reg
 
 ## Install
 
+### TypeScript / JavaScript (npm)
+
 ```bash
 pnpm add grab-bcv
 npm install grab-bcv
 yarn add grab-bcv
 ```
+
+### Blood (`grab_bcv`)
+
+`grab-bcv` also ships as an official, zero-capability (`caps: []`, `test_caps: []`), zero-`std.Unsafe`, zero-dependency [Blood](https://github.com/anomalyco/blood) library hosted from this same repository in strict version and differential-parity lockstep with TypeScript.
+
+```bash
+blood pkg add github:dpshde/grab-bcv@v0.1.12 --name grab_bcv
+blood pkg lock
+```
+
+```blood
+namespace my_app
+
+pub fn example() {
+    if grab_bcv.parse_passage("John 3:16-18") is .Ok(p) {
+        let canonical = grab_bcv.to_canonical_ref(p) // "JHN.3.16-18"
+        let display = grab_bcv.to_display_ref(p)     // "John 3:16-18"
+        let path = grab_bcv.to_resolver_path(p, "")  // "/jhn.3.16-18"
+        let _ = (canonical, display, path)
+    }
+
+    let refs = grab_bcv.find_any_passages("Read John 3:16,18-20 and (Ps. 133.1)")
+    let suggestions = grab_bcv.autocomplete("john 3:1", 3)
+    let para = grab_bcv.get_para_data("JHN", 3)
+    let _ = (refs, suggestions, para)
+}
+```
+
+See [blood/BENCHMARK_REPORT.md](./blood/BENCHMARK_REPORT.md) for parity methodology, zero-alloc proofs, and TypeScript vs. Blood WASM/ARM64 benchmarks.
 
 ## The five things you'll reach for
 

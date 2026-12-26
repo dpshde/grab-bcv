@@ -9,7 +9,9 @@ on:
       - "v*"
     paths:
       - "src/**"
+      - "blood/lib/**"
       - "package.json"
+      - "package.blood"
       - "pnpm-lock.yaml"
       - ".github/workflows/publish.yml"
   workflow_dispatch:
@@ -118,8 +120,27 @@ jobs:
             echo "grab-bcv@$package_version is already published; skipping npm publish."
           fi
 
-      - name: Run release gate
+      - name: Install Blood toolchain
         if: env.SHOULD_PUBLISH == 'true'
+        shell: bash
+        env:
+          BLOOD_VERSION: "0.0.23"
+          BLOOD_LINUX_SHA256: "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
+        run: |
+          set -euo pipefail
+          ARCHIVE="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${ARCHIVE}" -o "/tmp/${ARCHIVE}"
+          echo "${BLOOD_LINUX_SHA256}  /tmp/${ARCHIVE}" | sha256sum -c -
+          mkdir -p "$HOME/.blood/bin"
+          tar -xzf "/tmp/${ARCHIVE}" -C "$HOME/.blood"
+          BLOOD_EXE="$(find "$HOME/.blood" -type f -name blood -perm -111 | head -n 1)"
+          echo "BLOOD_BIN=${BLOOD_EXE}" >> "$GITHUB_ENV"
+          "$BLOOD_EXE" --version
+
+      - name: Run release gate (TypeScript + Blood zero-drift parity)
+        if: env.SHOULD_PUBLISH == 'true'
+        env:
+          REQUIRE_BLOOD: "1"
         run: pnpm run prepack
 
       - name: Publish to npm

@@ -1,5 +1,6 @@
 node_modules
 dist
+.blood
 .DS_Store
 coverage
 *.log

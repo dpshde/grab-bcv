@@ -7,6 +7,10 @@ on:
       - main
   pull_request:
 
+env:
+  BLOOD_VERSION: "0.0.23"
+  BLOOD_LINUX_SHA256: "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
+
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -25,8 +29,30 @@ jobs:
       - name: Typecheck
         run: pnpm run typecheck
 
-      - name: Test
+      - name: Test (TypeScript)
         run: pnpm run test
 
-      - name: Build
+      - name: Build (TypeScript)
         run: pnpm run build
+
+      - name: Install Blood toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHIVE="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${ARCHIVE}" -o "/tmp/${ARCHIVE}"
+          echo "${BLOOD_LINUX_SHA256}  /tmp/${ARCHIVE}" | sha256sum -c -
+          mkdir -p "$HOME/.blood/bin"
+          tar -xzf "/tmp/${ARCHIVE}" -C "$HOME/.blood"
+          BLOOD_EXE="$(find "$HOME/.blood" -type f -name blood -perm -111 | head -n 1)"
+          if [[ -z "$BLOOD_EXE" ]]; then
+            echo "Could not locate extracted blood binary" >&2
+            exit 1
+          fi
+          echo "BLOOD_BIN=${BLOOD_EXE}" >> "$GITHUB_ENV"
+          "$BLOOD_EXE" --version
+
+      - name: Zero-drift lockstep & exhaustive TS vs Blood parity gate
+        env:
+          REQUIRE_BLOOD: "1"
+        run: pnpm run check:blood

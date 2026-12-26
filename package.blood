@@ -1,0 +1,11 @@
+/// `grab_bcv`: zero-capability, zero-dependency, zero-`std.Unsafe` Bible passage parser,
+/// normalizer, share-link extractor, autocomplete engine, and paragraph-aware context expander.
+///
+/// Maintained in lockstep with TypeScript `grab-bcv` in the same repository.
+Package {
+    name: "grab_bcv"
+    version: "0.1.12"
+    src: "blood/lib"
+    caps: []
+    test_caps: []
+}

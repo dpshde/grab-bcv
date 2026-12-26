@@ -209,7 +209,7 @@ function findParagraphStyle(
   
   for (let i = 0; i < maxLookback; i++) {
     const prev = getPreviousVerse(current);
-    if (!prev || prev.chapter !== ref.chapter) break;
+    if (!prev || prev.book !== ref.book || prev.chapter !== ref.chapter) break;
     
     const prevKey = toVerseKey(prev);
     const prevStyle = paraStyles.get(prevKey);
@@ -245,8 +245,8 @@ function collectVersesParagraphAware(
     const nextVerse = direction === "before" ? getPreviousVerse(current) : getNextVerse(current);
     if (!nextVerse) break;
 
-    // Check chapter boundary
-    if (nextVerse.chapter !== current.chapter) {
+    // Check chapter/book boundary
+    if (nextVerse.book !== current.book || nextVerse.chapter !== current.chapter) {
       if (respectBoundaries && !allowCrossChapter) break;
       if (allowCrossChapter && crossChapterCount >= crossChapterLimit) break;
       crossChapterCount++;
@@ -312,7 +312,7 @@ function collectVersesByCount(
     const nextVerse = direction === "before" ? getPreviousVerse(current) : getNextVerse(current);
     if (!nextVerse) break;
 
-    if (nextVerse.chapter !== current.chapter) {
+    if (nextVerse.book !== current.book || nextVerse.chapter !== current.chapter) {
       if (respectBoundaries && !allowCrossChapter) break;
       if (allowCrossChapter && crossChapterCount >= crossChapterLimit) break;
       crossChapterCount++;

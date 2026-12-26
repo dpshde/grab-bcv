@@ -1,0 +1,166 @@
+/// `grab_bcv`: Pure-Blood, zero-capability (`caps: []`), zero-`std.Unsafe`, zero-dependency
+/// Bible passage parser, normalizer, share-link extractor, autocomplete engine, and
+/// paragraph-aware verse context expander.
+///
+/// Maintained in lockstep with TypeScript `grab-bcv` in `dpshde/grab-bcv`.
+namespace grab_bcv
+
+// ---------- Parsing ----------
+
+/// Parse natural text or OSIS reference (e.g. `"John 3:16-18"`, `"Ps. 133.1"`, `"JHN.3.16"`).
+pub fn parse_passage(input: str) -> Result<ParsedPassage, PassageParseError> {
+    let b: [u8] = input
+    parse_passage_fast(b)
+}
+
+/// Alias for `parse_passage`, mirroring TypeScript `tryParsePassage`.
+pub fn try_parse_passage(input: str) -> Result<ParsedPassage, PassageParseError> {
+    parse_passage(input)
+}
+
+/// Return the canonical OSIS string for a `ParsedPassage` (e.g. `"JHN.3.16-18"`).
+pub fn to_canonical_ref(parsed: ParsedPassage) -> str {
+    canonical_string(parsed)
+}
+
+/// Return the human-readable display string for a `ParsedPassage` (e.g. `"John 3:16-18"`).
+pub fn to_display_ref(parsed: ParsedPassage) -> str {
+    format_passage_for_display(parsed)
+}
+
+/// Format an error's human-readable message string (matching `PassageParseError.message`).
+pub fn error_message(err: PassageParseError) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    write_error_message(err, mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ---------- Book utilities ----------
+
+/// Return the 3-character OSIS book code (e.g. `"JHN"`) for a validated `BookIdx`.
+pub fn book_code(book: BookIdx) -> str {
+    OSIS_BOOK_CODES[book.to_u64()]
+}
+
+/// Return the canonical English book name (e.g. `"John"`) for a validated `BookIdx`.
+pub fn book_name(book: BookIdx) -> str {
+    OSIS_BOOK_NAMES[book.to_u64()]
+}
+
+/// Resolve an exact or fuzzy book name/abbreviation (rejects apocrypha and ambiguous ties).
+pub fn resolve_book(input: str) -> Option<BookIdx> {
+    let b: [u8] = input
+    resolve_book_alias(b)
+}
+
+/// Check if `code` is one of the 66 canonical uppercase OSIS book codes.
+pub fn is_osis_code(code: str) -> bool {
+    let b: [u8] = code
+    is_osis_book_code(b)
+}
+
+/// Parse an exact 3-character uppercase OSIS book code into `BookIdx`.
+pub fn parse_osis_code(code: str) -> Option<BookIdx> {
+    let b: [u8] = code
+    osis_code_to_book_bytes(b)
+}
+
+// ---------- Any-passage & share payloads ----------
+
+/// Parse a URL, share text, OSIS string, or natural reference into a single `ParsedPassage`.
+pub fn find_any_passage(input: str) -> Option<ParsedPassage> {
+    let b: [u8] = input
+    find_single_any_passage(b)
+}
+
+/// Extract all distinct valid passages in source order (including verse lists and URLs).
+pub fn find_any_passages(input: str) -> Vec<ParsedPassage> {
+    let b: [u8] = input
+    find_multiple_any_passages(b)
+}
+
+/// Result-returning single-passage any-parser (preserves cap & verse-list error details).
+pub fn try_parse_any_passage(input: str) -> Result<ParsedPassage, PassageParseError> {
+    let b: [u8] = input
+    try_parse_single_any_passage(b)
+}
+
+/// Result-returning multi-passage any-parser.
+pub fn try_parse_any_passages(input: str) -> Result<Vec<ParsedPassage>, PassageParseError> {
+    let b: [u8] = input
+    try_parse_multiple_any_passages(b)
+}
+
+/// Normalize any single string input into canonical, display, slug, route path, and route URL.
+pub fn normalize_any(input: str, route_base_url: str) -> Option<NormalizedPassage> {
+    let ib: [u8] = input
+    let bb: [u8] = route_base_url
+    normalize_any_passage(ib, bb)
+}
+
+/// Normalize a `{ url, text, title }` share payload into full route metadata.
+pub fn normalize_shared(payload: SharePayload, route_base_url: str) -> Option<NormalizedPassage> {
+    let bb: [u8] = route_base_url
+    normalize_shared_passage(payload, bb)
+}
+
+// ---------- Resolver routing & queries ----------
+
+/// Parse a URL query string (with or without leading `?`) into normalized `ResolverQuery`.
+pub fn parse_resolver_query(qs: str) -> ResolverQuery {
+    let b: [u8] = qs
+    parse_resolver_query_str(b)
+}
+
+/// Serialize a `ResolverQuery` into a leading-`?` query string (or `""` if empty).
+pub fn serialize_resolver_query(q: ResolverQuery) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    serialize_resolver_query_into(q, mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Build a resolver path such as `"/jhn.3.16-18"` or `"/jhn.3.16-18/web"`.
+pub fn to_resolver_path(parsed: ParsedPassage, suffix: str) -> str {
+    let sb: [u8] = suffix
+    let out = std.bytes.Bytes.with_capacity(48)
+    write_resolver_path(parsed, sb, mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Build a full resolver URL, returning `.None` if `base_url` is malformed (matching `helpers.ts`).
+pub fn to_resolver_url(base_url: str, parsed: ParsedPassage, suffix: str, query: ResolverQuery) -> Option<str> {
+    let bb: [u8] = base_url
+    let sb: [u8] = suffix
+    let out = std.bytes.Bytes.with_capacity(96)
+    if !try_write_resolver_url(bb, parsed, sb, query, mut out) {
+        return .None
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+// ---------- Autocomplete ----------
+
+/// Ranked type-ahead suggestions for books, chapters, verses, and same-chapter ranges.
+pub fn autocomplete(input: str, limit: i64) -> Vec<AutocompleteSuggestion> {
+    let b: [u8] = input
+    autocomplete_passage(b, limit)
+}
+
+// ---------- Paragraph data & verse context ----------
+
+/// Return true if bundled paragraph metadata exists for `(book_code, chapter)`.
+pub fn has_para_data(book_code_str: str, chapter: i64) -> bool {
+    let b: [u8] = book_code_str
+    has_paragraph_data(b, chapter)
+}
+
+/// Return bundled paragraph markers (`{ verse, style_id }`) for `(book_code, chapter)`.
+pub fn get_para_data(book_code_str: str, chapter: i64) -> Vec<ParagraphEntry> {
+    let b: [u8] = book_code_str
+    get_paragraph_data(b, chapter)
+}
+
+/// Alias for `get_verse_context`, mirroring TypeScript `expandContext`.
+pub fn expand_context(parsed: ParsedPassage, opts: ContextOptions) -> Option<ContextSelection> {
+    get_verse_context(parsed, opts)
+}

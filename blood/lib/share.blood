@@ -1,0 +1,1891 @@
+/// Share-payload, URL, and free-text Bible reference extraction (`src/share.ts`).
+/// Handles Bible.com, BibleGateway, Logos (`logos.com` & `logosres:`), Enduring Word,
+/// Route Bible, wd.bible, arbitrary URL slugs, prose references, and comma/semicolon lists.
+/// 100% safe Blood (zero `std.Unsafe`).
+namespace grab_bcv
+
+@derive(Copy, Eq)
+pub enum SourceKind {
+    Url,
+    Text,
+    Title,
+    Input,
+}
+
+pub fn source_kind_str(k: SourceKind) -> str {
+    match k {
+        .Url => "url"
+        .Text => "text"
+        .Title => "title"
+        .Input => "input"
+    }
+}
+
+pub struct SharePayload {
+    pub url: str = "",
+    pub text: str = "",
+    pub title: str = "",
+}
+
+pub struct NormalizedPassage {
+    pub passage: ParsedPassage,
+    pub slug: str,
+    pub route_path: str,
+    pub route_url: str,
+    pub source_kind: SourceKind,
+    pub source_value: str,
+}
+
+struct CandidateMatch {
+    token: str,
+    index: u64,
+    priority: u8,
+}
+
+struct ParsedUrl {
+    hostname: str,
+    pathname: str,
+    search: str, // includes '?' if present
+    hash: str,   // includes '#' if present
+}
+
+const SHARE_QUERY_KEYS: [str; 7] = [
+    "reference", "passage", "search", "q", "ref", "scripture", "verse",
+]
+
+fn push_unique_str(mut list: Vec<str>, val: str) {
+    let vb: [u8] = val
+    let t = trim_ascii_slice(vb)
+    if t.is_empty() { return }
+    let s = std.text.from_utf8_lossy(t)
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i] == s { return }
+        i += 1
+    }
+    list.push(move s)
+}
+
+fn push_unique_bytes(mut list: Vec<str>, raw: [u8]) {
+    let t = trim_ascii_slice(raw)
+    if t.is_empty() { return }
+    let s = std.text.from_utf8_lossy(t)
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i] == s { return }
+        i += 1
+    }
+    list.push(move s)
+}
+
+fn strip_slash_hash_q(raw: [u8]) -> [u8] {
+    let t = trim_ascii_slice(raw)
+    let start: u64 = 0
+    let end = t.len()
+    while start < end && (t[start] == 47u8 || t[start] == 35u8 || t[start] == 63u8) {
+        start += 1
+    }
+    while end > start && (t[end - 1] == 47u8 || t[end - 1] == 35u8 || t[end - 1] == 63u8) {
+        end -= 1
+    }
+    t[start..end]
+}
+
+fn strip_quotes(raw: [u8]) -> [u8] {
+    let start: u64 = 0
+    let end = raw.len()
+    while start < end && (raw[start] == 34u8 || raw[start] == 39u8 || raw[start] == 96u8) {
+        start += 1
+    }
+    while end > start && (raw[end - 1] == 34u8 || raw[end - 1] == 39u8 || raw[end - 1] == 96u8) {
+        end -= 1
+    }
+    raw[start..end]
+}
+
+/// Checks if `s` matches `^[1-3]?[A-Za-z]{2,}\.\d+(?:\.\d+)?(?:-[1-3]?[A-Za-z]{2,}\.\d+\.\d+|-\d+)?$`
+fn is_osis_shape(s: [u8]) -> bool {
+    let n = s.len()
+    if n < 4 { return false }
+    let i: u64 = 0
+    if s[0] >= 49u8 && s[0] <= 51u8 { i = 1 }
+    let l_start = i
+    while i < n && is_ascii_alpha(s[i]) { i += 1 }
+    if i - l_start < 2 || i >= n || s[i] != 46u8 { return false }
+    i += 1
+    let d1 = i
+    while i < n && is_ascii_digit(s[i]) { i += 1 }
+    if i == d1 { return false }
+    if i < n && s[i] == 46u8 {
+        i += 1
+        let d2 = i
+        while i < n && is_ascii_digit(s[i]) { i += 1 }
+        if i == d2 { return false }
+    }
+    if i == n { return true }
+    if s[i] != 45u8 { return false }
+    i += 1
+    if i >= n { return false }
+    // Either `-\d+` or `-[1-3]?[A-Za-z]{2,}\.\d+\.\d+`
+    let tail = s[i..n]
+    if is_all_digits(tail) { return true }
+    let j = i
+    if s[j] >= 49u8 && s[j] <= 51u8 { j += 1 }
+    let l2 = j
+    while j < n && is_ascii_alpha(s[j]) { j += 1 }
+    if j - l2 < 2 || j >= n || s[j] != 46u8 { return false }
+    j += 1
+    let d3 = j
+    while j < n && is_ascii_digit(s[j]) { j += 1 }
+    if j == d3 || j >= n || s[j] != 46u8 { return false }
+    j += 1
+    let d4 = j
+    while j < n && is_ascii_digit(s[j]) { j += 1 }
+    j > d4 && j == n
+}
+
+fn strip_translation_suffix(raw: [u8]) -> [u8] {
+    let cleaned = strip_slash_hash_q(raw)
+    // Find last '.'
+    let last_dot: u64 = cleaned.len()
+    let i = cleaned.len()
+    while i > 0 {
+        i -= 1
+        if cleaned[i] == 46u8 {
+            last_dot = i
+            break
+        }
+    }
+    if last_dot < cleaned.len() {
+        let suffix = cleaned[last_dot + 1..cleaned.len()]
+        if suffix.len() >= 2 && suffix.len() <= 8 {
+            let all_alnum = true
+            let k: u64 = 0
+            while k < suffix.len() {
+                if !is_ascii_alnum(suffix[k]) {
+                    all_alnum = false
+                    break
+                }
+                k += 1
+            }
+            if all_alnum {
+                let prefix = cleaned[0..last_dot]
+                if is_osis_shape(prefix) {
+                    return prefix
+                }
+            }
+        }
+    }
+    cleaned
+}
+
+fn resolve_logos_book(book_num: u64) -> Option<BookIdx> {
+    if book_num == 0u64 { return .None }
+    if book_num >= 61u64 && book_num <= 87u64 {
+        let shifted = book_num - 21u64
+        if shifted >= 40u64 && shifted <= 66u64 {
+            return .Some(BookIdx((shifted - 1u64).to_u8()))
+        }
+    }
+    if book_num <= 66u64 {
+        return .Some(BookIdx((book_num - 1u64).to_u8()))
+    }
+    .None
+}
+
+/// Parses Logos bible data-type refs: `bible(+ver)?.book.ch(.v)?(-end)?(.extra)*`
+fn parse_logos_reference(raw: [u8]) -> Option<str> {
+    let dec = std.bytes.Bytes.with_capacity(raw.len())
+    try_decode_uri_component(raw, mut dec)
+    let cleaned = strip_slash_hash_q(dec.view_of())
+    if cleaned.is_empty() { return .None }
+
+    // Last non-empty '/' segment
+    let seg_end = cleaned.len()
+    while seg_end > 0 && cleaned[seg_end - 1] == 47u8 { seg_end -= 1 }
+    let seg_start = seg_end
+    while seg_start > 0 && cleaned[seg_start - 1] != 47u8 { seg_start -= 1 }
+    let seg = cleaned[seg_start..seg_end]
+    let n = seg.len()
+    if n < 9 { return .None }
+
+    // Starts with "bible" (ci)
+    if !bytes_eq_ignore_ascii_case(seg[0..5], "bible") {
+        return .None
+    }
+    let i: u64 = 5
+    if i < n && seg[i] == 43u8 { // '+'
+        i += 1
+        let v_start = i
+        while i < n && (is_ascii_alnum(seg[i]) || seg[i] == 95u8 || seg[i] == 45u8) {
+            i += 1
+        }
+        if i == v_start { return .None }
+    }
+    if i >= n || seg[i] != 46u8 { return .None }
+    i += 1
+    let bn_start = i
+    while i < n && is_ascii_digit(seg[i]) { i += 1 }
+    if i == bn_start || i >= n || seg[i] != 46u8 { return .None }
+    let bn = parse_positive_u64(seg[bn_start..i])
+    let .Some(book) = resolve_logos_book(bn) else { return .None }
+
+    i += 1
+    let ch_start = i
+    while i < n && is_ascii_digit(seg[i]) { i += 1 }
+    if i == ch_start { return .None }
+    let ch = parse_positive_u64(seg[ch_start..i])
+    if ch == 0u64 { return .None }
+
+    let has_v = false
+    let v: u64 = 0
+    if i < n && seg[i] == 46u8 && i + 1 < n && is_ascii_digit(seg[i + 1]) {
+        i += 1
+        let vs = i
+        while i < n && is_ascii_digit(seg[i]) { i += 1 }
+        v = parse_positive_u64(seg[vs..i])
+        if v == 0u64 { return .None }
+        has_v = true
+    }
+
+    let has_end = false
+    let v_end: u64 = 0
+    if i < n && seg[i] == 45u8 {
+        i += 1
+        let es = i
+        while i < n && is_ascii_digit(seg[i]) { i += 1 }
+        if i == es { return .None }
+        v_end = parse_positive_u64(seg[es..i])
+        if !has_v || v_end < v { return .None }
+        has_end = true
+    }
+
+    // Trailing `(?:\.[a-z][a-z0-9_-]*)*`
+    while i < n {
+        if seg[i] != 46u8 { return .None }
+        i += 1
+        if i >= n || !is_ascii_alpha(seg[i]) { return .None }
+        i += 1
+        while i < n && (is_ascii_alnum(seg[i]) || seg[i] == 95u8 || seg[i] == 45u8) {
+            i += 1
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(24)
+    out.push_str(OSIS_BOOK_CODES[book.to_u64()])
+    out.push_byte(46u8)
+    out.push_u64(ch)
+    if has_v {
+        out.push_byte(46u8)
+        out.push_u64(v)
+        if has_end {
+            out.push_byte(45u8)
+            out.push_u64(v_end)
+        }
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+fn has_numeric_list_decoded(raw: [u8]) -> bool {
+    let dec = std.bytes.Bytes.with_capacity(raw.len())
+    try_decode_uri_component(raw, mut dec)
+    has_reference_list_bytes(dec.view_of())
+}
+
+fn try_canonical_from_candidate(raw: [u8]) -> Option<str> {
+    if has_numeric_list_decoded(raw) {
+        return .None
+    }
+    if parse_logos_reference(raw) is .Some(lc) {
+        return .Some(lc)
+    }
+
+    // Variants: [raw, decoded, decoded('_'->' '), stripped quotes, withoutTranslation]
+    let dec = std.bytes.Bytes.with_capacity(raw.len())
+    try_decode_uri_component(raw, mut dec)
+    let norm = std.bytes.Bytes.with_capacity(dec.len())
+    let dv = dec.view_of()
+    let i: u64 = 0
+    while i < dv.len() {
+        norm.push_byte(if dv[i] == 95u8 { 32u8 } else { dv[i] })
+        i += 1
+    }
+    let stripped = strip_quotes(norm.view_of())
+    let without_tr = strip_translation_suffix(stripped)
+
+    let variants: Vec<str> = Vec.with_capacity<str>(5)
+    push_unique_bytes(mut variants, raw)
+    push_unique_bytes(mut variants, dv)
+    push_unique_bytes(mut variants, norm.view_of())
+    push_unique_bytes(mut variants, stripped)
+    push_unique_bytes(mut variants, without_tr)
+
+    let vi: u64 = 0
+    while vi < variants.len() {
+        let cand_b: [u8] = variants[vi]
+        if parse_logos_reference(cand_b) is .Some(lc) {
+            return .Some(lc)
+        }
+        if parse_passage_fast(cand_b) is .Ok(p) {
+            return .Some(canonical_string(p))
+        }
+        vi += 1
+    }
+    .None
+}
+
+fn try_parse_url(raw: [u8]) -> Option<ParsedUrl> {
+    let t = trim_ascii_slice(raw)
+    if t.is_empty() { return .None }
+
+    // Check `www.` prefix -> treat as https://www.
+    let work = std.bytes.Bytes.with_capacity(t.len() + 8)
+    if bytes_starts_with(t, "www.") {
+        work.push_str("https://")
+        work.push_bytes(t)
+    } else {
+        work.push_bytes(t)
+    }
+    let s = work.view_of()
+
+    // Must have valid scheme `[a-zA-Z][a-zA-Z0-9+.-]*:` without spaces before ':'
+    if !is_ascii_alpha(s[0]) { return .None }
+    let colon: u64 = 1
+    while colon < s.len() && s[colon] != 58u8 {
+        let c = s[colon]
+        if !is_ascii_alnum(c) && c != 43u8 && c != 45u8 && c != 46u8 {
+            return .None
+        }
+        colon += 1
+    }
+    if colon >= s.len() { return .None }
+
+    // Reject whitespace inside URL (JS URL fails on whitespace in host; also keep parity)
+    let after_colon = colon + 1
+    let has_slashes = after_colon + 1 < s.len() && s[after_colon] == 47u8 && s[after_colon + 1] == 47u8
+
+    // Split off #hash
+    let hash_pos = std.bytes.find_byte(s, after_colon, s.len(), 35u8)
+    let hash_slice: [u8] = if hash_pos < s.len() { s[hash_pos..s.len()] } else { "" }
+
+    // Split off ?search before hash
+    let q_pos = std.bytes.find_byte(s, after_colon, hash_pos, 63u8)
+    let search_slice: [u8] = if q_pos < hash_pos { s[q_pos..hash_pos] } else { "" }
+
+    if has_slashes {
+        let auth_start = after_colon + 2
+        let path_pos = std.bytes.find_byte(s, auth_start, q_pos, 47u8)
+        let auth = s[auth_start..path_pos]
+        if auth.is_empty() { return .None }
+        // Strip userinfo@ and :port from hostname
+        let host_start: u64 = 0
+        let k: u64 = 0
+        while k < auth.len() {
+            if is_ascii_space(auth[k]) { return .None }
+            if auth[k] == 64u8 { host_start = k + 1 }
+            k += 1
+        }
+        let host_end = auth.len()
+        let p = host_start
+        while p < auth.len() {
+            if auth[p] == 58u8 {
+                host_end = p
+                break
+            }
+            p += 1
+        }
+        let host_raw = auth[host_start..host_end]
+        if host_raw.is_empty() { return .None }
+        let host_low = std.bytes.Bytes.with_capacity(host_raw.len())
+        let hi: u64 = 0
+        while hi < host_raw.len() {
+            host_low.push_byte(to_ascii_lower(host_raw[hi]))
+            hi += 1
+        }
+        let path_slice: [u8] = if path_pos < q_pos { s[path_pos..q_pos] } else { "/" }
+        return .Some(ParsedUrl {
+            hostname: std.text.from_utf8_lossy(host_low.view_of()),
+            pathname: std.text.from_utf8_lossy(path_slice),
+            search: std.text.from_utf8_lossy(search_slice),
+            hash: std.text.from_utf8_lossy(hash_slice),
+        })
+    }
+
+    // Non-hierarchical URI like `logosres:bible+niv.64.3.16`
+    let path_slice = s[after_colon..q_pos]
+    .Some(ParsedUrl {
+        hostname: "",
+        pathname: std.text.from_utf8_lossy(path_slice),
+        search: std.text.from_utf8_lossy(search_slice),
+        hash: std.text.from_utf8_lossy(hash_slice),
+    })
+}
+
+fn parse_enduring_word_path(pathname: [u8]) -> Option<str> {
+    // Match `/bible-commentary/([a-z0-9-]+)-(\d+)/?$` (case-insensitive)
+    let low = std.bytes.Bytes.with_capacity(pathname.len())
+    let i: u64 = 0
+    while i < pathname.len() {
+        low.push_byte(to_ascii_lower(pathname[i]))
+        i += 1
+    }
+    let s = low.view_of()
+    let end = s.len()
+    if end > 0 && s[end - 1] == 47u8 { end -= 1 }
+    let prefix: [u8] = "/bible-commentary/"
+    let idx = std.bytes.find(s, 0, end, prefix)
+    if idx == end { return .None }
+    let tail = s[idx + prefix.len()..end]
+    // Last '-' followed by digits
+    let dash = tail.len()
+    let k = tail.len()
+    while k > 0 {
+        k -= 1
+        if tail[k] == 45u8 {
+            dash = k
+            break
+        }
+    }
+    if dash == 0 || dash >= tail.len() - 1 { return .None }
+    let slug = tail[0..dash]
+    let ch_raw = tail[dash + 1..tail.len()]
+    if !is_all_digits(ch_raw) { return .None }
+    let .Some(book) = lookup_enduring_word_slug(slug) else { return .None }
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_str(OSIS_BOOK_CODES[book.to_u64()])
+    out.push_byte(46u8)
+    out.push_bytes(ch_raw)
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+fn parse_verse_anchor(hash_raw: [u8]) -> Option<str> {
+    let cleaned = strip_slash_hash_q(hash_raw)
+    if cleaned.is_empty() { return .None }
+    let n = cleaned.len()
+    let i: u64 = 0
+    // Optional `v(?:erse)?[=:.-]?`
+    if to_ascii_lower(cleaned[0]) == 118u8 {
+        i = 1
+        if i + 4 <= n && bytes_eq_ignore_ascii_case(cleaned[1..5], "erse") {
+            i = 5
+        }
+        if i < n && (cleaned[i] == 61u8 || cleaned[i] == 58u8 || cleaned[i] == 46u8 || cleaned[i] == 45u8) {
+            i += 1
+        }
+    }
+    let s_start = i
+    while i < n && is_ascii_digit(cleaned[i]) { i += 1 }
+    if i == s_start { return .None }
+    let v1 = parse_positive_u64(cleaned[s_start..i])
+    if v1 == 0u64 { return .None }
+
+    if i == n {
+        let out = std.bytes.Bytes.with_capacity(8)
+        out.push_u64(v1)
+        return .Some(std.text.from_utf8_lossy(out.view_of()))
+    }
+    if cleaned[i] != 45u8 { return .None }
+    i += 1
+    let e_start = i
+    while i < n && is_ascii_digit(cleaned[i]) { i += 1 }
+    if i == e_start || i != n { return .None }
+    let v2 = parse_positive_u64(cleaned[e_start..i])
+    if v2 < v1 { return .None }
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_u64(v1)
+    out.push_byte(45u8)
+    out.push_u64(v2)
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+fn canonical_specificity_score(canonical: [u8]) -> u64 {
+    match parse_passage_fast(canonical) {
+        .Ok(p) => match p.range_type {
+            .CrossReference => 140u64
+            .SameChapter => 130u64
+            .Single => 120u64
+            .ChapterRange => 60u64
+            .Chapter => 40u64
+        }
+        .Err(_) => 0u64
+    }
+}
+
+fn select_best_canonical(candidates: [str]) -> Option<str> {
+    let uniq: Vec<str> = Vec.with_capacity<str>(candidates.len())
+    let ci: u64 = 0
+    while ci < candidates.len() {
+        push_unique_str(mut uniq, candidates[ci])
+        ci += 1
+    }
+
+    let has_best = false
+    let best_canon: str = ""
+    let best_score: u64 = 0
+    let best_len: u64 = 0
+
+    let i: u64 = 0
+    while i < uniq.len() {
+        let cb: [u8] = uniq[i]
+        if try_canonical_from_candidate(cb) is .Some(canon) {
+            let can_b: [u8] = canon
+            let score = canonical_specificity_score(can_b)
+            let clen = cb.len()
+            if !has_best || score > best_score || (score == best_score && clen < best_len) {
+                has_best = true
+                best_canon = canon
+                best_score = score
+                best_len = clen
+            }
+        }
+        i += 1
+    }
+    if has_best { .Some(best_canon) } else { .None }
+}
+
+/// Checks whether a URL token starts at `src[pos]` matching `(?:https?://|[a-z][a-z0-9+.-]*://|www\.)[^\s)]+`.
+/// Returns end offset (`> pos`) if matched, else `pos`.
+fn match_url_token_at(src: [u8], pos: u64) -> u64 {
+    let n = src.len()
+    if pos + 4 >= n { return pos }
+
+    let ok = false
+    if bytes_eq_ignore_ascii_case(src[pos..pos + 4], "www.") {
+        ok = true
+    } else if is_ascii_alpha(src[pos]) {
+        let k = pos + 1
+        while k < n && k - pos <= 32 {
+            let c = src[k]
+            if c == 58u8 {
+                if k + 2 < n && src[k + 1] == 47u8 && src[k + 2] == 47u8 {
+                    ok = true
+                }
+                break
+            }
+            if !is_ascii_alnum(c) && c != 43u8 && c != 45u8 && c != 46u8 {
+                break
+            }
+            k += 1
+        }
+    }
+    if !ok { return pos }
+
+    let end = pos
+    while end < n && !is_ascii_space(src[end]) && src[end] != 41u8 {
+        end += 1
+    }
+    // Must have at least 1 char after prefix
+    if bytes_eq_ignore_ascii_case(src[pos..pos + 4], "www.") && end <= pos + 4 {
+        return pos
+    }
+    end
+}
+
+fn extract_url_tokens(src: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < src.len() {
+        let end = match_url_token_at(src, i)
+        if end > i {
+            out.push(std.text.from_utf8_lossy(src[i..end]))
+            i = end
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+fn is_leading_wrapper(b: u8) -> bool {
+    b == 40u8 || b == 91u8 || b == 123u8 || b == 34u8 || b == 39u8 || b == 96u8
+}
+
+fn is_trailing_wrapper(b: u8) -> bool {
+    b == 41u8 || b == 93u8 || b == 125u8 || b == 34u8 || b == 44u8 || b == 59u8
+        || b == 46u8 || b == 33u8 || b == 63u8 || b == 39u8 || b == 96u8
+}
+
+fn normalize_candidate_token(raw: [u8]) -> [u8] {
+    let t = trim_ascii_slice(raw)
+    let start: u64 = 0
+    let end = t.len()
+    while start < end && is_leading_wrapper(t[start]) { start += 1 }
+    while end > start && is_trailing_wrapper(t[end - 1]) { end -= 1 }
+    trim_ascii_slice(t[start..end])
+}
+
+/// Parses a comma/semicolon-separated verse list (same-chapter or cross-chapter within same book).
+fn parse_verse_list(raw: [u8]) -> Vec<str> {
+    let dec = std.bytes.Bytes.with_capacity(raw.len())
+    try_decode_uri_component(raw, mut dec)
+    let norm = std.bytes.Bytes.with_capacity(dec.len())
+    normalize_intake_into(dec.view_of(), mut norm)
+    let trimmed = normalize_candidate_token(norm.view_of())
+
+    // Strip trailing `\.[A-Za-z][A-Za-z0-9]{1,7}$`
+    let end = trimmed.len()
+    let last_dot = end
+    let k = end
+    while k > 0 {
+        k -= 1
+        if trimmed[k] == 46u8 {
+            last_dot = k
+            break
+        }
+    }
+    if last_dot < end {
+        let suf = trimmed[last_dot + 1..end]
+        if suf.len() >= 2 && suf.len() <= 8 && is_ascii_alpha(suf[0]) {
+            let ok = true
+            let si: u64 = 1
+            while si < suf.len() {
+                if !is_ascii_alnum(suf[si]) { ok = false; break }
+                si += 1
+            }
+            if ok { end = last_dot }
+        }
+    }
+    let body = trimmed[0..end]
+
+    // Split on `\s*[,;]\s*`
+    let parts: Vec<str> = []
+    let pos: u64 = 0
+    while pos < body.len() {
+        let sep = pos
+        while sep < body.len() && body[sep] != 44u8 && body[sep] != 59u8 {
+            sep += 1
+        }
+        parts.push(std.text.from_utf8_lossy(trim_ascii_slice(body[pos..sep])))
+        pos = if sep < body.len() { sep + 1 } else { body.len() }
+    }
+    if parts.len() < 2 {
+        return []
+    }
+
+    // Validate parts[1..] match `^\d+(?:[:.]\d+)?(?:-\d+)?$`
+    let pi: u64 = 1
+    while pi < parts.len() {
+        let pb: [u8] = parts[pi]
+        if !is_verse_list_item(pb) {
+            return []
+        }
+        pi += 1
+    }
+
+    let first_b: [u8] = parts[0]
+    let .Ok(first) = parse_passage_fast(first_b) else { return [] }
+    if first.start.verse == 0u16 || first.start.book != first.end.book || first.start.chapter != first.end.chapter {
+        return []
+    }
+
+    let canonicals: Vec<str> = Vec.with_capacity<str>(parts.len())
+    canonicals.push(canonical_string(first))
+
+    let code = OSIS_BOOK_CODES[first.start.book.to_u64()]
+    let tmp = std.bytes.Bytes.with_capacity(32)
+    let j: u64 = 1
+    while j < parts.len() {
+        let pb: [u8] = parts[j]
+        tmp.clear()
+        tmp.push_str(code)
+        tmp.push_byte(46u8)
+        // Check if `^(\d+)[:.](\d+(?:-\d+)?)$`
+        let sep_pos: u64 = pb.len()
+        let qi: u64 = 0
+        while qi < pb.len() && is_ascii_digit(pb[qi]) { qi += 1 }
+        if qi > 0 && qi < pb.len() && (pb[qi] == 58u8 || pb[qi] == 46u8) {
+            sep_pos = qi
+        }
+        if sep_pos < pb.len() {
+            tmp.push_bytes(pb[0..sep_pos])
+            tmp.push_byte(46u8)
+            tmp.push_bytes(pb[sep_pos + 1..pb.len()])
+        } else {
+            tmp.push_u64(first.start.chapter.to_u64())
+            tmp.push_byte(46u8)
+            tmp.push_bytes(pb)
+        }
+        let .Ok(parsed) = parse_passage_fast(tmp.view_of()) else { return [] }
+        canonicals.push(canonical_string(parsed))
+        j += 1
+    }
+    canonicals
+}
+
+fn is_verse_list_item(s: [u8]) -> bool {
+    let n = s.len()
+    if n == 0 { return false }
+    let i: u64 = 0
+    while i < n && is_ascii_digit(s[i]) { i += 1 }
+    if i == 0 { return false }
+    if i < n && (s[i] == 58u8 || s[i] == 46u8) {
+        i += 1
+        let d2 = i
+        while i < n && is_ascii_digit(s[i]) { i += 1 }
+        if i == d2 { return false }
+    }
+    if i < n && s[i] == 45u8 {
+        i += 1
+        let d3 = i
+        while i < n && is_ascii_digit(s[i]) { i += 1 }
+        if i == d3 { return false }
+    }
+    i == n
+}
+
+/// Branch 1 of `REFERENCE_TOKEN_PATTERN`:
+/// `([1-3]?[A-Za-z]{2,})\.\d+(?:\.\d+)?(?:-[1-3]?[A-Za-z]{2,}\.\d+\.\d+|-\d+)?(?:\.[A-Za-z0-9]{2,8})?`
+/// Returns `Some((end_pos, book_end))` if matched at `pos`.
+fn match_osis_ref_at(src: [u8], pos: u64) -> Option<(u64, u64)> {
+    let n = src.len()
+    let i = pos
+    if i < n && src[i] >= 49u8 && src[i] <= 51u8 { i += 1 }
+    let l_start = i
+    while i < n && is_ascii_alpha(src[i]) { i += 1 }
+    if i - l_start < 2 { return .None }
+    let book_end = i
+    if i >= n || src[i] != 46u8 { return .None }
+    i += 1
+    let d1 = i
+    while i < n && is_ascii_digit(src[i]) { i += 1 }
+    if i == d1 { return .None }
+
+    // Optional `.\d+`
+    if i + 1 < n && src[i] == 46u8 && is_ascii_digit(src[i + 1]) {
+        i += 1
+        while i < n && is_ascii_digit(src[i]) { i += 1 }
+    }
+
+    // Optional `-[1-3]?[A-Za-z]{2,}\.\d+\.\d+` or `-\d+`
+    if i + 1 < n && src[i] == 45u8 {
+        let save = i
+        let j = i + 1
+        // Try full OSIS end first
+        let matched_full = false
+        let f = j
+        if f < n && src[f] >= 49u8 && src[f] <= 51u8 { f += 1 }
+        let fl = f
+        while f < n && is_ascii_alpha(src[f]) { f += 1 }
+        if f - fl >= 2 && f < n && src[f] == 46u8 {
+            f += 1
+            let fd1 = f
+            while f < n && is_ascii_digit(src[f]) { f += 1 }
+            if f > fd1 && f < n && src[f] == 46u8 {
+                f += 1
+                let fd2 = f
+                while f < n && is_ascii_digit(src[f]) { f += 1 }
+                if f > fd2 {
+                    i = f
+                    matched_full = true
+                }
+            }
+        }
+        if !matched_full {
+            if is_ascii_digit(src[j]) {
+                let d_end = j
+                while d_end < n && is_ascii_digit(src[d_end]) { d_end += 1 }
+                i = d_end
+            } else {
+                i = save
+            }
+        }
+    }
+
+    // Optional `\.[A-Za-z0-9]{2,8}`
+    if i + 2 < n && src[i] == 46u8 {
+        let t = i + 1
+        while t < n && t - (i + 1) < 8 && is_ascii_alnum(src[t]) { t += 1 }
+        if t - (i + 1) >= 2 {
+            i = t
+        }
+    }
+
+    .Some((i, book_end))
+}
+
+/// Checks if `src[pos..]` matches `\s*ff?\b` (case-insensitive)
+fn is_following_word_boundary(src: [u8], pos: u64) -> bool {
+    let n = src.len()
+    let i = pos
+    while i < n && is_ascii_space(src[i]) { i += 1 }
+    if i >= n || (src[i] != 102u8 && src[i] != 70u8) { return false }
+    i += 1
+    if i < n && (src[i] == 102u8 || src[i] == 70u8) { i += 1 }
+    if i >= n { return true }
+    let next = src[i]
+    !(is_ascii_alnum(next) || next == 95u8)
+}
+
+/// Completes Branch 2 after a candidate `book_end`:
+/// `\.?\s*\d+(?:(?::|\s|\.(?=\d)|\.\s(?=\d+\s*ff?\b))\d+)?(?:-\d+)?(?:\s*ff?\.?(?![A-Za-z]))?`
+fn match_natural_tail_at(src: [u8], book_end: u64) -> Option<u64> {
+    let n = src.len()
+    let i = book_end
+    if i < n && src[i] == 46u8 { i += 1 }
+    while i < n && is_ascii_space(src[i]) { i += 1 }
+    let ch_start = i
+    while i < n && is_ascii_digit(src[i]) { i += 1 }
+    if i == ch_start { return .None }
+
+    // Optional verse: `:\d+` | `\s\d+` | `\.\d+` | `\.\s\d+(?=\s*ff?\b)`
+    if i + 1 < n && src[i] == 58u8 && is_ascii_digit(src[i + 1]) {
+        i += 1
+        while i < n && is_ascii_digit(src[i]) { i += 1 }
+    } else if i + 1 < n && is_ascii_space(src[i]) && is_ascii_digit(src[i + 1]) {
+        i += 1
+        while i < n && is_ascii_digit(src[i]) { i += 1 }
+    } else if i + 1 < n && src[i] == 46u8 && is_ascii_digit(src[i + 1]) {
+        i += 1
+        while i < n && is_ascii_digit(src[i]) { i += 1 }
+    } else if i + 2 < n && src[i] == 46u8 && is_ascii_space(src[i + 1]) && is_ascii_digit(src[i + 2]) {
+        let v_end = i + 2
+        while v_end < n && is_ascii_digit(src[v_end]) { v_end += 1 }
+        if is_following_word_boundary(src, v_end) {
+            i = v_end
+        }
+    }
+
+    // Optional `-\d+`
+    if i + 1 < n && src[i] == 45u8 && is_ascii_digit(src[i + 1]) {
+        i += 1
+        while i < n && is_ascii_digit(src[i]) { i += 1 }
+    }
+
+    // Optional `\s*ff?\.?(?![A-Za-z])`
+    let f_save = i
+    let f = i
+    while f < n && is_ascii_space(src[f]) { f += 1 }
+    if f < n && (src[f] == 102u8 || src[f] == 70u8) {
+        f += 1
+        if f < n && (src[f] == 102u8 || src[f] == 70u8) { f += 1 }
+        if f < n && src[f] == 46u8 { f += 1 }
+        if f >= n || !is_ascii_alpha(src[f]) {
+            i = f
+        } else {
+            i = f_save
+        }
+    }
+
+    .Some(i)
+}
+
+/// Branch 2 of `REFERENCE_TOKEN_PATTERN`:
+/// `((?:[1-3](?:st|nd|rd)?\s*|(?:first|second|third|i{1,3})\s+)?[A-Za-z]+(?:\s+of\s+[A-Za-z]+)?)` + tail.
+fn match_natural_ref_at(src: [u8], pos: u64) -> Option<(u64, u64)> {
+    let n = src.len()
+    if pos >= n { return .None }
+
+    // Try with optional ordinal prefix first (greedy, like JS regex)
+    let prefix_end = pos
+    let has_prefix = false
+
+    if src[pos] >= 49u8 && src[pos] <= 51u8 {
+        let p = pos + 1
+        if p + 2 <= n {
+            let a = to_ascii_lower(src[p])
+            let b = to_ascii_lower(src[p + 1])
+            if (a == 115u8 && b == 116u8) || (a == 110u8 && b == 100u8) || (a == 114u8 && b == 100u8) {
+                p += 2
+            }
+        }
+        while p < n && is_ascii_space(src[p]) { p += 1 }
+        prefix_end = p
+        has_prefix = true
+    } else if pos + 5 < n && bytes_eq_ignore_ascii_case(src[pos..pos + 5], "first") && is_ascii_space(src[pos + 5]) {
+        let p = pos + 5
+        while p < n && is_ascii_space(src[p]) { p += 1 }
+        prefix_end = p
+        has_prefix = true
+    } else if pos + 6 < n && bytes_eq_ignore_ascii_case(src[pos..pos + 6], "second") && is_ascii_space(src[pos + 6]) {
+        let p = pos + 6
+        while p < n && is_ascii_space(src[p]) { p += 1 }
+        prefix_end = p
+        has_prefix = true
+    } else if pos + 5 < n && bytes_eq_ignore_ascii_case(src[pos..pos + 5], "third") && is_ascii_space(src[pos + 5]) {
+        let p = pos + 5
+        while p < n && is_ascii_space(src[p]) { p += 1 }
+        prefix_end = p
+        has_prefix = true
+    } else if to_ascii_lower(src[pos]) == 105u8 {
+        // Greedy `i{1,3}\s+`
+        let p = pos
+        let ic: u64 = 0
+        while p < n && ic < 3 && to_ascii_lower(src[p]) == 105u8 {
+            p += 1
+            ic += 1
+        }
+        if p < n && is_ascii_space(src[p]) {
+            while p < n && is_ascii_space(src[p]) { p += 1 }
+            prefix_end = p
+            has_prefix = true
+        }
+    }
+
+    if has_prefix {
+        if try_match_book_and_tail(src, prefix_end) is .Some(res) {
+            return .Some(res)
+        }
+    }
+    // Backtrack: no ordinal prefix (e.g. "I 3" or "First 2" or normal book starting with alpha)
+    if is_ascii_alpha(src[pos]) {
+        return try_match_book_and_tail(src, pos)
+    }
+    .None
+}
+
+fn try_match_book_and_tail(src: [u8], word_start: u64) -> Option<(u64, u64)> {
+    let n = src.len()
+    let i = word_start
+    while i < n && is_ascii_alpha(src[i]) { i += 1 }
+    if i == word_start { return .None }
+    let w1_end = i
+
+    // Try greedy `(?:\s+of\s+[A-Za-z]+)` first
+    let p = w1_end
+    while p < n && is_ascii_space(src[p]) { p += 1 }
+    if p > w1_end && p + 3 <= n && bytes_eq_ignore_ascii_case(src[p..p + 2], "of") && is_ascii_space(src[p + 2]) {
+        let q = p + 2
+        while q < n && is_ascii_space(src[q]) { q += 1 }
+        let w2_start = q
+        while q < n && is_ascii_alpha(src[q]) { q += 1 }
+        if q > w2_start {
+            if match_natural_tail_at(src, q) is .Some(end_pos) {
+                return .Some((end_pos, q))
+            }
+        }
+    }
+
+    if match_natural_tail_at(src, w1_end) is .Some(end_pos) {
+        return .Some((end_pos, w1_end))
+    }
+    .None
+}
+
+/// Matches `^\s*[,;]\s*\d` on `after`.
+fn starts_with_list_sep_digit(after: [u8]) -> bool {
+    let i: u64 = 0
+    while i < after.len() && is_ascii_space(after[i]) { i += 1 }
+    if i >= after.len() || (after[i] != 44u8 && after[i] != 59u8) { return false }
+    i += 1
+    while i < after.len() && is_ascii_space(after[i]) { i += 1 }
+    i < after.len() && is_ascii_digit(after[i])
+}
+
+/// Checks if `after` starts with `\s*[,;]\s*([1-3](?:st|nd|rd)?\s*[A-Za-z]+)[.\s]*\d`
+/// where group 1 resolves to a valid book alias.
+fn starts_with_numbered_book_after_sep(after: [u8]) -> bool {
+    let n = after.len()
+    let i: u64 = 0
+    while i < n && is_ascii_space(after[i]) { i += 1 }
+    if i >= n || (after[i] != 44u8 && after[i] != 59u8) { return false }
+    i += 1
+    while i < n && is_ascii_space(after[i]) { i += 1 }
+    let book_start = i
+    if i >= n || after[i] < 49u8 || after[i] > 51u8 { return false }
+    i += 1
+    if i + 2 <= n {
+        let a = to_ascii_lower(after[i])
+        let b = to_ascii_lower(after[i + 1])
+        if (a == 115u8 && b == 116u8) || (a == 110u8 && b == 100u8) || (a == 114u8 && b == 100u8) {
+            i += 2
+        }
+    }
+    while i < n && is_ascii_space(after[i]) { i += 1 }
+    let alpha_start = i
+    while i < n && is_ascii_alpha(after[i]) { i += 1 }
+    if i == alpha_start { return false }
+    let book_raw = after[book_start..i]
+    while i < n && (after[i] == 46u8 || is_ascii_space(after[i])) { i += 1 }
+    if i >= n || !is_ascii_digit(after[i]) { return false }
+    resolve_book_alias(book_raw).is_some()
+}
+
+/// Matches `^\s*[,;]\s*\d+(?:[:.]\d+)?(?:-\d+)?(?![A-Za-z0-9:]|[.-]\d)` on `after`.
+/// Returns matched byte length (`0` if no match).
+fn match_list_continuation(after: [u8]) -> u64 {
+    let n = after.len()
+    let i: u64 = 0
+    while i < n && is_ascii_space(after[i]) { i += 1 }
+    if i >= n || (after[i] != 44u8 && after[i] != 59u8) { return 0u64 }
+    i += 1
+    while i < n && is_ascii_space(after[i]) { i += 1 }
+    let d1 = i
+    while i < n && is_ascii_digit(after[i]) { i += 1 }
+    if i == d1 { return 0u64 }
+
+    if i + 1 < n && (after[i] == 58u8 || after[i] == 46u8) && is_ascii_digit(after[i + 1]) {
+        i += 1
+        while i < n && is_ascii_digit(after[i]) { i += 1 }
+    }
+    if i + 1 < n && after[i] == 45u8 && is_ascii_digit(after[i + 1]) {
+        i += 1
+        while i < n && is_ascii_digit(after[i]) { i += 1 }
+    }
+
+    // Negative lookahead: `(?![A-Za-z0-9:]|[.-]\d)`
+    if i < n {
+        let c = after[i]
+        if is_ascii_alnum(c) || c == 58u8 { return 0u64 }
+        if (c == 46u8 || c == 45u8) && i + 1 < n && is_ascii_digit(after[i + 1]) {
+            return 0u64
+        }
+    }
+    i
+}
+
+/// Checks `^[.\s]*\d+(?:-\d+)?(?:\.[A-Za-z][A-Za-z0-9]{1,7})?$`
+fn is_chapter_only_tail(tail: [u8]) -> bool {
+    let n = tail.len()
+    let i: u64 = 0
+    while i < n && (tail[i] == 46u8 || is_ascii_space(tail[i])) { i += 1 }
+    let d1 = i
+    while i < n && is_ascii_digit(tail[i]) { i += 1 }
+    if i == d1 { return false }
+    if i + 1 < n && tail[i] == 45u8 && is_ascii_digit(tail[i + 1]) {
+        i += 1
+        while i < n && is_ascii_digit(tail[i]) { i += 1 }
+    }
+    if i < n && tail[i] == 46u8 {
+        i += 1
+        if i >= n || !is_ascii_alpha(tail[i]) { return false }
+        let ts = i
+        i += 1
+        while i < n && is_ascii_alnum(src_byte(tail, i)) { i += 1 }
+        if i - ts < 2 || i - ts > 8 { return false }
+    }
+    i == n
+}
+
+@inline
+fn src_byte(s: [u8], i: u64) -> u8 { s[i] }
+
+/// Extracts all candidate reference matches from prose, masking URLs with NUL bytes.
+fn extract_reference_matches(raw_text: [u8]) -> Vec<CandidateMatch> {
+    let norm_buf = std.bytes.Bytes.with_capacity(raw_text.len())
+    normalize_intake_into(raw_text, mut norm_buf)
+    let norm_text = norm_buf.view_of()
+
+    // Mask URL tokens with NUL bytes so rejected URLs never leak prose matches
+    let masked_buf = std.bytes.Bytes.with_capacity(norm_text.len())
+    masked_buf.push_bytes(norm_text)
+    let m_pos: u64 = 0
+    while m_pos < norm_text.len() {
+        let u_end = match_url_token_at(norm_text, m_pos)
+        if u_end > m_pos {
+            let sl = masked_buf.slice_mut(m_pos, u_end)
+            let z: u64 = 0
+            while z < sl.len() {
+                sl[z] = 0u8
+                z += 1
+            }
+            m_pos = u_end
+        } else {
+            m_pos += 1
+        }
+    }
+
+    let source = masked_buf.view_of()
+    let norm_whole = normalize_candidate_token(norm_text)
+    let matches: Vec<CandidateMatch> = []
+    let n = source.len()
+    let pos: u64 = 0
+
+    while pos < n {
+        if pos > 0 && is_ascii_alnum(source[pos - 1]) {
+            pos += 1
+            continue
+        }
+        let m_opt: Option<(u64, u64)> = match match_osis_ref_at(source, pos) {
+            .Some(r) => .Some(r)
+            .None => match_natural_ref_at(source, pos)
+        }
+        let .Some(m) = m_opt else {
+            pos += 1
+            continue
+        }
+        let match_end = m.0
+        let book_end = m.1
+        let book_raw = source[pos..book_end]
+
+        if resolve_book_alias(book_raw).is_none() {
+            pos += 1
+            continue
+        }
+
+        let cur_end = match_end
+        let invalid_list = false
+        while cur_end < n && starts_with_list_sep_digit(source[cur_end..n]) {
+            if starts_with_numbered_book_after_sep(source[cur_end..n]) {
+                break
+            }
+            let cont_len = match_list_continuation(source[cur_end..n])
+            if cont_len == 0u64 {
+                invalid_list = true
+                break
+            }
+            cur_end += cont_len
+        }
+        if invalid_list {
+            pos = cur_end
+            continue
+        }
+
+        let tok_slice = source[pos..cur_end]
+        if has_reference_list_norm(tok_slice) && cur_end + 2 < n && source[cur_end] == 46u8 && is_ascii_alpha(source[cur_end + 1]) {
+            let t = cur_end + 2
+            while t < n && t - (cur_end + 1) < 8 && is_ascii_alnum(source[t]) { t += 1 }
+            // Word boundary `\b` after translation suffix
+            if t >= n || !(is_ascii_alnum(source[t]) || source[t] == 95u8) {
+                cur_end = t
+                tok_slice = source[pos..cur_end]
+            }
+        }
+
+        let tail = source[book_end..cur_end]
+        if is_chapter_only_tail(tail) && !bytes_eq(norm_whole, tok_slice) {
+            let ak_buf: [u8; 64] = [0u8; 64]
+            let akr = to_alias_key_into(book_raw, mut ak_buf)
+            let is_exact = !akr.1 && lookup_exact_alias(ak_buf[0..akr.0]).is_some()
+            if !is_exact {
+                pos += 1
+                continue
+            }
+        }
+
+        matches.push(CandidateMatch {
+            token: std.text.from_utf8_lossy(tok_slice),
+            index: pos,
+            priority: 2u8,
+        })
+        pos = cur_end
+    }
+    matches
+}
+
+fn extract_reference_tokens(text: [u8]) -> Vec<str> {
+    let ms = extract_reference_matches(text)
+    let out: Vec<str> = Vec.with_capacity<str>(ms.len())
+    let i: u64 = 0
+    while i < ms.len() {
+        push_unique_str(mut out, ms[i].token)
+        i += 1
+    }
+    out
+}
+
+fn collect_candidate_matches(raw_input: [u8]) -> Vec<CandidateMatch> {
+    let norm_buf = std.bytes.Bytes.with_capacity(raw_input.len())
+    normalize_intake_into(raw_input, mut norm_buf)
+    let input = norm_buf.view_of()
+
+    let out: Vec<CandidateMatch> = []
+
+    // URL tokens (priority 3)
+    let pos: u64 = 0
+    while pos < input.len() {
+        let u_end = match_url_token_at(input, pos)
+        if u_end > pos {
+            add_candidate_match(mut out, input[pos..u_end], pos, 3u8)
+            pos = u_end
+        } else {
+            pos += 1
+        }
+    }
+
+    // Reference matches (priority 2)
+    let refs = extract_reference_matches(input)
+    let ri: u64 = 0
+    while ri < refs.len() {
+        let tb: [u8] = refs[ri].token
+        add_candidate_match(mut out, tb, refs[ri].index, refs[ri].priority)
+        ri += 1
+    }
+
+    // Sort by (index asc, priority desc, token.len desc)
+    let i: u64 = 1
+    while i < out.len() {
+        let j = i
+        while j > 0 {
+            let swap = cand_less(out[j], out[j - 1])
+            if !swap { break }
+            let tmp = out[j].token.clone()
+            let tmp_i = out[j].index
+            let tmp_p = out[j].priority
+            out[j] = CandidateMatch {
+                token: out[j - 1].token.clone(),
+                index: out[j - 1].index,
+                priority: out[j - 1].priority,
+            }
+            out[j - 1] = CandidateMatch { token: tmp, index: tmp_i, priority: tmp_p }
+            j -= 1
+        }
+        i += 1
+    }
+    out
+}
+
+fn cand_less(a: CandidateMatch, b: CandidateMatch) -> bool {
+    if a.index != b.index { return a.index < b.index }
+    if a.priority != b.priority { return a.priority > b.priority }
+    a.token.len() > b.token.len()
+}
+
+fn add_candidate_match(mut list: Vec<CandidateMatch>, raw: [u8], index: u64, priority: u8) {
+    let tok_b = normalize_candidate_token(raw)
+    if tok_b.is_empty() { return }
+    let tok = std.text.from_utf8_lossy(tok_b)
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i].token == tok {
+            if index < list[i].index || (index == list[i].index && priority > list[i].priority) {
+                list[i].index = index
+                list[i].priority = priority
+            }
+            return
+        }
+        i += 1
+    }
+    list.push(CandidateMatch { token: tok, index, priority })
+}
+
+fn normalize_url_surface(text: [u8], mut out: std.bytes.Bytes) {
+    let dec = std.bytes.Bytes.with_capacity(text.len())
+    try_decode_uri_component(text, mut dec)
+    let dv = dec.view_of()
+    out.clear()
+    let prev_space = true
+    let i: u64 = 0
+    while i < dv.len() {
+        let b = dv[i]
+        let is_sep = is_ascii_space(b) || b == 95u8 || b == 46u8 || b == 47u8
+            || b == 63u8 || b == 38u8 || b == 35u8 || b == 61u8
+            || b == 43u8 || b == 37u8 || b == 45u8
+        if is_sep {
+            if !prev_space {
+                out.push_byte(32u8)
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+        i += 1
+    }
+    // Trim trailing space
+    if out.len() > 0 && out.view_of()[out.len() - 1] == 32u8 {
+        out.resize(out.len() - 1, 0u8)
+    }
+}
+
+fn extract_reference_windows(text: [u8], mut candidates: Vec<str>) {
+    // Extract up to 80 `[A-Za-z0-9]+` tokens
+    let starts: [u64; 80] = [0u64; 80]
+    let ends: [u64; 80] = [0u64; 80]
+    let tok_has_alpha: [bool; 80] = [false; 80]
+    let tok_has_digit: [bool; 80] = [false; 80]
+    let tok_all_digit: [bool; 80] = [false; 80]
+    let count: u64 = 0
+
+    let i: u64 = 0
+    while i < text.len() && count < 80 {
+        while i < text.len() && !is_ascii_alnum(text[i]) { i += 1 }
+        if i >= text.len() { break }
+        let s = i
+        let ha = false
+        let hd = false
+        while i < text.len() && is_ascii_alnum(text[i]) {
+            if is_ascii_alpha(text[i]) { ha = true }
+            if is_ascii_digit(text[i]) { hd = true }
+            i += 1
+        }
+        starts[count] = s
+        ends[count] = i
+        tok_has_alpha[count] = ha
+        tok_has_digit[count] = hd
+        tok_all_digit[count] = hd && !ha
+        count += 1
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(64)
+    let st: u64 = 0
+    while st < count {
+        let len: u64 = 2
+        while len <= 6 && st + len <= count {
+            let ha = false
+            let hd = false
+            let k: u64 = 0
+            while k < len {
+                if tok_has_alpha[st + k] { ha = true }
+                if tok_has_digit[st + k] { hd = true }
+                k += 1
+            }
+            if ha && hd {
+                // space-joined window
+                buf.clear()
+                let m: u64 = 0
+                while m < len {
+                    if m > 0 { buf.push_byte(32u8) }
+                    buf.push_bytes(text[starts[st + m]..ends[st + m]])
+                    m += 1
+                }
+                push_unique_bytes(mut candidates, buf.view_of())
+
+                // If last 2 tokens are digits and len > 2: `book ch:v`
+                if len > 2 && tok_all_digit[st + len - 2] && tok_all_digit[st + len - 1] {
+                    buf.clear()
+                    let m2: u64 = 0
+                    while m2 < len - 2 {
+                        if m2 > 0 { buf.push_byte(32u8) }
+                        buf.push_bytes(text[starts[st + m2]..ends[st + m2]])
+                        m2 += 1
+                    }
+                    buf.push_byte(32u8)
+                    buf.push_bytes(text[starts[st + len - 2]..ends[st + len - 2]])
+                    buf.push_byte(58u8)
+                    buf.push_bytes(text[starts[st + len - 1]..ends[st + len - 1]])
+                    push_unique_bytes(mut candidates, buf.view_of())
+                }
+
+                // If last 3 tokens are digits and len > 3: `book ch:v1-v2`
+                if len > 3 && tok_all_digit[st + len - 3] && tok_all_digit[st + len - 2] && tok_all_digit[st + len - 1] {
+                    buf.clear()
+                    let m3: u64 = 0
+                    while m3 < len - 3 {
+                        if m3 > 0 { buf.push_byte(32u8) }
+                        buf.push_bytes(text[starts[st + m3]..ends[st + m3]])
+                        m3 += 1
+                    }
+                    buf.push_byte(32u8)
+                    buf.push_bytes(text[starts[st + len - 3]..ends[st + len - 3]])
+                    buf.push_byte(58u8)
+                    buf.push_bytes(text[starts[st + len - 2]..ends[st + len - 2]])
+                    buf.push_byte(45u8)
+                    buf.push_bytes(text[starts[st + len - 1]..ends[st + len - 1]])
+                    push_unique_bytes(mut candidates, buf.view_of())
+                }
+            }
+            len += 1
+        }
+        st += 1
+    }
+}
+
+fn collect_query_params(qs_raw: [u8], mut all_vals: Vec<str>, mut keys: Vec<str>) {
+    let s = if qs_raw.len() > 0 && (qs_raw[0] == 63u8 || qs_raw[0] == 35u8) {
+        qs_raw[1..qs_raw.len()]
+    } else {
+        qs_raw
+    }
+    let pos: u64 = 0
+    let kb = std.bytes.Bytes.with_capacity(32)
+    let vb = std.bytes.Bytes.with_capacity(64)
+    while pos < s.len() {
+        let amp = pos
+        while amp < s.len() && s[amp] != 38u8 { amp += 1 }
+        let pair = s[pos..amp]
+        if !pair.is_empty() {
+            let eq: u64 = 0
+            while eq < pair.len() && pair[eq] != 61u8 { eq += 1 }
+            let rk = pair[0..eq]
+            let rv: [u8] = if eq < pair.len() { pair[eq + 1..pair.len()] } else { "" }
+            decode_form_component(rk, mut kb)
+            decode_form_component(rv, mut vb)
+            keys.push(std.text.from_utf8_lossy(kb.view_of()))
+            all_vals.push(std.text.from_utf8_lossy(vb.view_of()))
+        }
+        pos = if amp < s.len() { amp + 1 } else { s.len() }
+    }
+}
+
+fn get_first_param(keys: [str], vals: [str], name: str) -> Option<str> {
+    let i: u64 = 0
+    while i < keys.len() {
+        if keys[i] == name {
+            return .Some(vals[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+fn contains_digit(s: [u8]) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if is_ascii_digit(s[i]) { return true }
+        i += 1
+    }
+    false
+}
+
+fn parse_from_url(raw: [u8], multiple: bool) -> Vec<str> {
+    let .Some(parsed) = try_parse_url(raw) else { return [] }
+
+    let candidates: Vec<str> = []
+    let ch_ctx_cands: Vec<str> = []
+
+    let path_b: [u8] = parsed.pathname
+    let dec_path = std.bytes.Bytes.with_capacity(path_b.len())
+    try_decode_uri_component(path_b, mut dec_path)
+
+    // Split decoded pathname into non-empty decoded segments
+    let segments: Vec<str> = []
+    let sp: u64 = 0
+    let dpv = dec_path.view_of()
+    let seg_dec = std.bytes.Bytes.with_capacity(64)
+    while sp < dpv.len() {
+        while sp < dpv.len() && dpv[sp] == 47u8 { sp += 1 }
+        if sp >= dpv.len() { break }
+        let se = sp
+        while se < dpv.len() && dpv[se] != 47u8 { se += 1 }
+        try_decode_uri_component(dpv[sp..se], mut seg_dec)
+        segments.push(std.text.from_utf8_lossy(seg_dec.view_of()))
+        sp = se
+    }
+
+    // /v1/p/{ref}
+    if segments.len() >= 3 && segments[0] == "v1" && segments[1] == "p" {
+        candidates.push(segments[2].clone())
+        ch_ctx_cands.push(segments[2].clone())
+    }
+
+    // /bible/{ver?}/{ref}
+    let si: u64 = 0
+    while si < segments.len() {
+        let sb: [u8] = segments[si]
+        if bytes_eq_ignore_ascii_case(sb, "bible") {
+            if si + 1 < segments.len() {
+                let nxt_b: [u8] = segments[si + 1]
+                if is_all_digits(nxt_b) {
+                    if si + 2 < segments.len() {
+                        candidates.push(segments[si + 2].clone())
+                        ch_ctx_cands.push(segments[si + 2].clone())
+                    }
+                } else {
+                    candidates.push(segments[si + 1].clone())
+                    ch_ctx_cands.push(segments[si + 1].clone())
+                }
+            }
+            break
+        }
+        si += 1
+    }
+
+    // Segments containing digits
+    let si2: u64 = 0
+    while si2 < segments.len() {
+        let sb: [u8] = segments[si2]
+        if contains_digit(sb) {
+            candidates.push(segments[si2].clone())
+        }
+        si2 += 1
+    }
+
+    // Logos hostname hints
+    if parsed.hostname.contains("logos.com") {
+        let li: u64 = 0
+        while li < segments.len() {
+            let sb: [u8] = segments[li]
+            if bytes_eq_ignore_ascii_case(sb, "bible") && li + 1 < segments.len() {
+                candidates.push(segments[li + 1].clone())
+            }
+            if bytes_eq_ignore_ascii_case(sb, "references") && li + 1 < segments.len() {
+                candidates.push(segments[li + 1].clone())
+            }
+            li += 1
+        }
+    }
+
+    // Query params
+    let q_keys: Vec<str> = []
+    let q_vals: Vec<str> = []
+    let search_b: [u8] = parsed.search
+    if !search_b.is_empty() {
+        collect_query_params(search_b, mut q_vals, mut q_keys)
+    }
+
+    if parsed.hostname.contains("biblegateway.com") {
+        if get_first_param(q_keys.view_of(), q_vals.view_of(), "search") is .Some(v) {
+            if !v.is_empty() { candidates.push(v) }
+        }
+    }
+
+    let qi: u64 = 0
+    while qi < q_vals.len() {
+        if !q_vals[qi].is_empty() {
+            candidates.push(q_vals[qi].clone())
+        }
+        qi += 1
+    }
+
+    if parse_enduring_word_path(dpv) is .Some(ew) {
+        candidates.push(ew)
+    }
+
+    let ski: u64 = 0
+    while ski < SHARE_QUERY_KEYS.len() {
+        if get_first_param(q_keys.view_of(), q_vals.view_of(), SHARE_QUERY_KEYS[ski]) is .Some(v) {
+            if !v.is_empty() { candidates.push(v) }
+        }
+        ski += 1
+    }
+
+    // Hash handling
+    let hash_b: [u8] = parsed.hash
+    if hash_b.len() > 1 {
+        let dec_hash = std.bytes.Bytes.with_capacity(hash_b.len())
+        try_decode_uri_component(hash_b[1..hash_b.len()], mut dec_hash)
+        let dhv = dec_hash.view_of()
+        if !dhv.is_empty() {
+            candidates.push(std.text.from_utf8_lossy(dhv))
+            let h_keys: Vec<str> = []
+            let h_vals: Vec<str> = []
+            collect_query_params(dhv, mut h_vals, mut h_keys)
+            let hki: u64 = 0
+            while hki < SHARE_QUERY_KEYS.len() {
+                if get_first_param(h_keys.view_of(), h_vals.view_of(), SHARE_QUERY_KEYS[hki]) is .Some(v) {
+                    if !v.is_empty() { candidates.push(v) }
+                }
+                hki += 1
+            }
+            let hvi: u64 = 0
+            while hvi < h_vals.len() {
+                if !h_vals[hvi].is_empty() { candidates.push(h_vals[hvi].clone()) }
+                hvi += 1
+            }
+
+            if parse_verse_anchor(dhv) is .Some(va) {
+                let uniq_ctx: Vec<str> = []
+                let ci: u64 = 0
+                while ci < ch_ctx_cands.len() {
+                    push_unique_str(mut uniq_ctx, ch_ctx_cands[ci])
+                    ci += 1
+                }
+                let ui: u64 = 0
+                while ui < uniq_ctx.len() {
+                    let cb: [u8] = uniq_ctx[ui]
+                    if try_canonical_from_candidate(cb) is .Some(cc) {
+                        let ccb: [u8] = cc
+                        if parse_passage_fast(ccb) is .Ok(pp) {
+                            if pp.range_type is .Chapter {
+                                let comb = std.bytes.Bytes.with_capacity(cc.len() + va.len() + 1)
+                                comb.push_str(cc)
+                                comb.push_byte(46u8)
+                                comb.push_str(va)
+                                candidates.push(std.text.from_utf8_lossy(comb.view_of()))
+                            }
+                        }
+                    }
+                    ui += 1
+                }
+            }
+        }
+    }
+
+    if multiple {
+        let mi: u64 = 0
+        while mi < candidates.len() {
+            let cb: [u8] = candidates[mi]
+            let vlist = parse_verse_list(cb)
+            if !vlist.is_empty() {
+                return vlist
+            }
+            mi += 1
+        }
+    }
+
+    if select_best_canonical(candidates.view_of()) is .Some(best) {
+        let res: Vec<str> = []
+        res.push(best)
+        return res
+    }
+
+    // Generic URL slug fallback
+    let generic_sources: Vec<str> = []
+    push_unique_str(mut generic_sources, parsed.hostname)
+    push_unique_bytes(mut generic_sources, dpv)
+    let sg: u64 = 0
+    while sg < segments.len() {
+        push_unique_str(mut generic_sources, segments[sg])
+        sg += 1
+    }
+    let dec_s = std.bytes.Bytes.with_capacity(search_b.len())
+    try_decode_uri_component(search_b, mut dec_s)
+    push_unique_bytes(mut generic_sources, dec_s.view_of())
+    let dec_h = std.bytes.Bytes.with_capacity(hash_b.len())
+    try_decode_uri_component(hash_b, mut dec_h)
+    push_unique_bytes(mut generic_sources, dec_h.view_of())
+
+    let all_url = std.bytes.Bytes.with_capacity(raw.len())
+    all_url.push_str(parsed.hostname)
+    all_url.push_str(parsed.pathname)
+    all_url.push_str(parsed.search)
+    all_url.push_str(parsed.hash)
+    let dec_all = std.bytes.Bytes.with_capacity(all_url.len())
+    try_decode_uri_component(all_url.view_of(), mut dec_all)
+    push_unique_bytes(mut generic_sources, dec_all.view_of())
+
+    let surf = std.bytes.Bytes.with_capacity(128)
+    let g_dec = std.bytes.Bytes.with_capacity(128)
+    let g_norm = std.bytes.Bytes.with_capacity(128)
+    let gi: u64 = 0
+    while gi < generic_sources.len() {
+        let gb: [u8] = generic_sources[gi]
+        try_decode_uri_component(gb, mut g_dec)
+        normalize_intake_into(g_dec.view_of(), mut g_norm)
+        if !has_reference_list_norm(g_norm.view_of()) {
+            normalize_url_surface(g_norm.view_of(), mut surf)
+            let sv = surf.view_of()
+            if !sv.is_empty() {
+                candidates.push(std.text.from_utf8_lossy(sv))
+                let rtoks = extract_reference_tokens(sv)
+                let rti: u64 = 0
+                while rti < rtoks.len() {
+                    candidates.push(rtoks[rti].clone())
+                    rti += 1
+                }
+                extract_reference_windows(sv, mut candidates)
+            }
+        }
+        gi += 1
+    }
+
+    if select_best_canonical(candidates.view_of()) is .Some(best2) {
+        let res: Vec<str> = []
+        res.push(best2)
+        return res
+    }
+    []
+}
+
+fn parse_from_text(raw: [u8]) -> Option<str> {
+    if try_canonical_from_candidate(raw) is .Some(d) {
+        return .Some(d)
+    }
+    let urls = extract_url_tokens(raw)
+    let ui: u64 = 0
+    while ui < urls.len() {
+        let ub: [u8] = urls[ui]
+        let ur = parse_from_url(ub, false)
+        if !ur.is_empty() {
+            return .Some(ur[0].clone())
+        }
+        ui += 1
+    }
+    let rtoks = extract_reference_tokens(raw)
+    let ri: u64 = 0
+    while ri < rtoks.len() {
+        let rb: [u8] = rtoks[ri]
+        if try_canonical_from_candidate(rb) is .Some(c) {
+            return .Some(c)
+        }
+        ri += 1
+    }
+    .None
+}
+
+fn parse_candidate_canonical(cand: [u8]) -> Option<str> {
+    let ur = parse_from_url(cand, false)
+    if !ur.is_empty() {
+        return .Some(ur[0].clone())
+    }
+    if try_canonical_from_candidate(cand) is .Some(c) {
+        return .Some(c)
+    }
+    parse_from_text(cand)
+}
+
+fn extract_shared_field(vb: [u8]) -> Option<str> {
+    let t = trim_ascii_slice(vb)
+    if t.is_empty() { return .None }
+    let ur = parse_from_url(t, false)
+    if !ur.is_empty() {
+        return .Some(ur[0].clone())
+    }
+    parse_from_text(t)
+}
+
+pub fn extract_shared_canonical(payload: SharePayload) -> Option<str> {
+    let ub: [u8] = payload.url
+    if extract_shared_field(ub) is .Some(c) { return .Some(c) }
+    let tb: [u8] = payload.text
+    if extract_shared_field(tb) is .Some(c) { return .Some(c) }
+    let tlb: [u8] = payload.title
+    extract_shared_field(tlb)
+}
+
+fn make_normalized_passage(
+    p: ParsedPassage,
+    kind: SourceKind,
+    source_val: str,
+    route_base_url: [u8],
+) -> NormalizedPassage {
+    let sb = std.bytes.Bytes.with_capacity(24)
+    write_slug(p, mut sb)
+    let slug = std.text.from_utf8_lossy(sb.view_of())
+
+    let pb = std.bytes.Bytes.with_capacity(28)
+    write_resolver_path(p, "", mut pb)
+    let route_path = std.text.from_utf8_lossy(pb.view_of())
+
+    let base: [u8] = if trim_ascii_slice(route_base_url).is_empty() {
+        "https://route.bible"
+    } else {
+        route_base_url
+    }
+    let ub = std.bytes.Bytes.with_capacity(64)
+    write_resolver_url(base, p, "", resolver_query_empty(), mut ub)
+    let route_url = std.text.from_utf8_lossy(ub.view_of())
+
+    NormalizedPassage {
+        passage: p,
+        slug,
+        route_path,
+        route_url,
+        source_kind: kind,
+        source_value: source_val.clone(),
+    }
+}
+
+fn normalize_shared_field(vb: [u8], kind: SourceKind, route_base_url: [u8]) -> Option<NormalizedPassage> {
+    let t = trim_ascii_slice(vb)
+    if t.is_empty() { return .None }
+    let .Some(canon) = parse_candidate_canonical(t) else { return .None }
+    let cb: [u8] = canon
+    let .Ok(p) = parse_passage_fast(cb) else { return .None }
+    .Some(make_normalized_passage(p, kind, std.text.from_utf8_lossy(t), route_base_url))
+}
+
+pub fn normalize_shared_passage(payload: SharePayload, route_base_url: [u8]) -> Option<NormalizedPassage> {
+    let ub: [u8] = payload.url
+    if normalize_shared_field(ub, .Url, route_base_url) is .Some(np) { return .Some(np) }
+    let tb: [u8] = payload.text
+    if normalize_shared_field(tb, .Text, route_base_url) is .Some(np) { return .Some(np) }
+    let tlb: [u8] = payload.title
+    normalize_shared_field(tlb, .Title, route_base_url)
+}
+
+pub fn parse_shared_passage(payload: SharePayload) -> Option<ParsedPassage> {
+    match normalize_shared_passage(payload, "https://route.bible") {
+        .Some(np) => .Some(np.passage)
+        .None => .None
+    }
+}
+
+pub fn try_parse_shared_passage(payload: SharePayload) -> Result<ParsedPassage, PassageParseError> {
+    let .Some(canon) = extract_shared_canonical(payload) else {
+        return .Err(err_empty())
+    }
+    let cb: [u8] = canon
+    parse_passage_fast(cb)
+}
+
+fn get_any_passage_candidate(input: [u8]) -> Option<str> {
+    let t = trim_ascii_slice(input)
+    if t.is_empty() { return .None }
+    let s = std.text.from_utf8_lossy(t)
+    let payload = SharePayload { url: s.clone(), text: s.clone(), title: s.clone() }
+    match extract_shared_canonical(payload) {
+        .Some(c) => .Some(c)
+        .None => .Some(s)
+    }
+}
+
+pub fn find_single_any_passage(input: [u8]) -> Option<ParsedPassage> {
+    let .Some(cand) = get_any_passage_candidate(input) else { return .None }
+    let cb: [u8] = cand
+    if has_numeric_list_decoded(cb) { return .None }
+    match parse_passage_fast(cb) {
+        .Ok(p) => .Some(p)
+        .Err(_) => .None
+    }
+}
+
+pub fn try_parse_single_any_passage(input: [u8]) -> Result<ParsedPassage, PassageParseError> {
+    let .Some(cand) = get_any_passage_candidate(input) else {
+        return .Err(err_empty())
+    }
+    let cb: [u8] = cand
+    if has_numeric_list_decoded(cb) {
+        return .Err(err_list_requires_multiple())
+    }
+    parse_passage_fast(cb)
+}
+
+pub fn normalize_any_passage(input: [u8], route_base_url: [u8]) -> Option<NormalizedPassage> {
+    let .Some(p) = find_single_any_passage(input) else { return .None }
+    .Some(make_normalized_passage(
+        p,
+        .Input,
+        std.text.from_utf8_lossy(input),
+        route_base_url
+    ))
+}
+
+fn add_unique_passage(mut out: Vec<ParsedPassage>, p: ParsedPassage) {
+    let i: u64 = 0
+    while i < out.len() {
+        if out[i].start == p.start && out[i].end == p.end && out[i].range_type == p.range_type {
+            return
+        }
+        i += 1
+    }
+    out.push(p)
+}
+
+pub fn find_multiple_any_passages(input: [u8]) -> Vec<ParsedPassage> {
+    let t = trim_ascii_slice(input)
+    if t.is_empty() { return [] }
+
+    let out: Vec<ParsedPassage> = []
+    let cands = collect_candidate_matches(t)
+    let ci: u64 = 0
+    while ci < cands.len() {
+        let tb: [u8] = cands[ci].token
+        let canonicals = parse_from_url(tb, true)
+        if canonicals.is_empty() {
+            let vlist = parse_verse_list(tb)
+            let vi: u64 = 0
+            while vi < vlist.len() {
+                canonicals.push(vlist[vi].clone())
+                vi += 1
+            }
+        }
+        if canonicals.is_empty() {
+            if parse_candidate_canonical(tb) is .Some(c) {
+                canonicals.push(c)
+            }
+        }
+        let ki: u64 = 0
+        while ki < canonicals.len() {
+            let cb: [u8] = canonicals[ki]
+            if parse_passage_fast(cb) is .Ok(p) {
+                add_unique_passage(mut out, p)
+            }
+            ki += 1
+        }
+        ci += 1
+    }
+
+    if !out.is_empty() {
+        return out
+    }
+    if find_single_any_passage(t) is .Some(p) {
+        add_unique_passage(mut out, p)
+    }
+    out
+}
+
+pub fn try_parse_multiple_any_passages(input: [u8]) -> Result<Vec<ParsedPassage>, PassageParseError> {
+    let passages = find_multiple_any_passages(input)
+    if !passages.is_empty() {
+        return .Ok(passages)
+    }
+    match try_parse_single_any_passage(input) {
+        .Ok(p) => {
+            let v: Vec<ParsedPassage> = []
+            v.push(p)
+            .Ok(v)
+        }
+        .Err(e) => .Err(e)
+    }
+}

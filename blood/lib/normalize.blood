@@ -1,0 +1,373 @@
+/// SIMD-accelerated input normalization (NFKC compatibility mappings for Bible references,
+/// full-width punctuation, Unicode dash variants, and invisible bidi/zero-width stripping).
+/// 100% safe Blood (zero `std.Unsafe`).
+namespace grab_bcv
+
+/// Returns true when every byte in `src` is `< 0x80` (7-bit ASCII).
+/// Uses portable `std.simd.u8x32` / `std.simd.u8x16` (ARM64 NEON & WASM simd128).
+@inline
+@overflow(wrap)
+pub fn is_pure_ascii(src: [u8]) -> bool {
+    let n = src.len()
+    let i: u64 = 0
+    let hi32: simd<u8, 32> = std.simd.u8x32.splat(128u8)
+    let z32: simd<u8, 32> = std.simd.u8x32.splat(0u8)
+    while i + 32 <= n {
+        let v: simd<u8, 32> = std.simd.u8x32.load(src, i)
+        if ((v & hi32) != z32).bitmask() != 0u32 {
+            return false
+        }
+        i += 32
+    }
+    if i + 16 <= n {
+        let hi16: simd<u8, 16> = std.simd.u8x16.splat(128u8)
+        let z16: simd<u8, 16> = std.simd.u8x16.splat(0u8)
+        let v: simd<u8, 16> = std.simd.u8x16.load(src, i)
+        if ((v & hi16) != z16).bitmask() != 0u32 {
+            return false
+        }
+        i += 16
+    }
+    while i < n {
+        if src[i] >= 128u8 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+@inline
+pub fn is_ascii_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+@inline
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+@inline
+pub fn is_ascii_upper(b: u8) -> bool {
+    b >= 65u8 && b <= 90u8
+}
+
+@inline
+pub fn is_ascii_lower(b: u8) -> bool {
+    b >= 97u8 && b <= 122u8
+}
+
+@inline
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+@inline
+pub fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+@inline
+pub fn to_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+@inline
+pub fn to_ascii_upper(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+@inline
+pub fn trim_ascii_range(src: [u8]) -> (u64, u64) {
+    let start: u64 = 0
+    let end: u64 = src.len()
+    while start < end && is_ascii_space(src[start]) {
+        start += 1
+    }
+    while end > start && is_ascii_space(src[end - 1]) {
+        end -= 1
+    }
+    (start, end)
+}
+
+@inline
+pub fn trim_ascii_slice(src: [u8]) -> [u8] {
+    let r = trim_ascii_range(src)
+    src[r.0..r.1]
+}
+
+@inline
+fn decode_utf8_at(src: [u8], pos: u64) -> (u32, u64) {
+    let b0 = src[pos]
+    if b0 < 128u8 {
+        return (b0.to_u32(), 1u64)
+    }
+    let n = src.len()
+    if (b0 & 0xE0u8) == 0xC0u8 && pos + 1 < n {
+        let b1 = src[pos + 1]
+        if (b1 & 0xC0u8) == 0x80u8 {
+            let cp = ((b0 & 0x1Fu8).to_u32() << 6) | (b1 & 0x3Fu8).to_u32()
+            return (cp, 2u64)
+        }
+    } else if (b0 & 0xF0u8) == 0xE0u8 && pos + 2 < n {
+        let b1 = src[pos + 1]
+        let b2 = src[pos + 2]
+        if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 {
+            let cp = ((b0 & 0x0Fu8).to_u32() << 12)
+                | ((b1 & 0x3Fu8).to_u32() << 6)
+                | (b2 & 0x3Fu8).to_u32()
+            return (cp, 3u64)
+        }
+    } else if (b0 & 0xF8u8) == 0xF0u8 && pos + 3 < n {
+        let b1 = src[pos + 1]
+        let b2 = src[pos + 2]
+        let b3 = src[pos + 3]
+        if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 && (b3 & 0xC0u8) == 0x80u8 {
+            let cp = ((b0 & 0x07u8).to_u32() << 18)
+                | ((b1 & 0x3Fu8).to_u32() << 12)
+                | ((b2 & 0x3Fu8).to_u32() << 6)
+                | (b3 & 0x3Fu8).to_u32()
+            return (cp, 4u64)
+        }
+    }
+    (b0.to_u32(), 1u64)
+}
+
+fn is_invisible_formatting(cp: u32) -> bool {
+    cp == 0x061Cu32
+        || (cp >= 0x200Bu32 && cp <= 0x200Fu32)
+        || (cp >= 0x202Au32 && cp <= 0x202Eu32)
+        || (cp >= 0x2066u32 && cp <= 0x2069u32)
+        || cp == 0xFEFFu32
+}
+
+fn is_dash_variant(cp: u32) -> bool {
+    (cp >= 0x2010u32 && cp <= 0x2015u32)
+        || cp == 0x2212u32
+        || cp == 0xFE58u32
+        || cp == 0xFE63u32
+        || cp == 0xFF0Du32
+}
+
+fn is_unicode_space(cp: u32) -> bool {
+    cp == 0x00A0u32
+        || (cp >= 0x2000u32 && cp <= 0x200Au32)
+        || cp == 0x202Fu32
+        || cp == 0x205Fu32
+        || cp == 0x3000u32
+}
+
+priv fn nfkc_compat_str(cp: u32) -> str {
+    // Roman numerals U+2160..U+216B & U+2170..U+217B
+    if cp == 0x2160u32 { return "I" }
+    if cp == 0x2161u32 { return "II" }
+    if cp == 0x2162u32 { return "III" }
+    if cp == 0x2163u32 { return "IV" }
+    if cp == 0x2164u32 { return "V" }
+    if cp == 0x2165u32 { return "VI" }
+    if cp == 0x2166u32 { return "VII" }
+    if cp == 0x2167u32 { return "VIII" }
+    if cp == 0x2168u32 { return "IX" }
+    if cp == 0x2169u32 { return "X" }
+    if cp == 0x216Au32 { return "XI" }
+    if cp == 0x216Bu32 { return "XII" }
+    if cp == 0x2170u32 { return "i" }
+    if cp == 0x2171u32 { return "ii" }
+    if cp == 0x2172u32 { return "iii" }
+    if cp == 0x2173u32 { return "iv" }
+    if cp == 0x2174u32 { return "v" }
+    if cp == 0x2175u32 { return "vi" }
+    if cp == 0x2176u32 { return "vii" }
+    if cp == 0x2177u32 { return "viii" }
+    if cp == 0x2178u32 { return "ix" }
+    if cp == 0x2179u32 { return "x" }
+    if cp == 0x217Au32 { return "xi" }
+    if cp == 0x217Bu32 { return "xii" }
+    // Latin presentation ligatures U+FB00..U+FB06
+    if cp == 0xFB00u32 { return "ff" }
+    if cp == 0xFB01u32 { return "fi" }
+    if cp == 0xFB02u32 { return "fl" }
+    if cp == 0xFB03u32 { return "ffi" }
+    if cp == 0xFB04u32 { return "ffl" }
+    if cp == 0xFB05u32 || cp == 0xFB06u32 { return "st" }
+    ""
+}
+
+/// Normalizes UTF-8 intake bytes into `out`, matching `normalizePassageIntakeText`:
+/// NFKC compatibility forms (full-width ASCII, Unicode spaces, Roman numerals, super/subscripts),
+/// full-width punctuation, invisible formatting removal, and dash variant normalization.
+pub fn normalize_intake_into(src: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    if is_pure_ascii(src) {
+        out.push_bytes(src)
+        return
+    }
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let b0 = src[i]
+        if b0 < 128u8 {
+            out.push_byte(b0)
+            i += 1
+            continue
+        }
+        let dec = decode_utf8_at(src, i)
+        let cp = dec.0
+        let step = dec.1
+        if is_invisible_formatting(cp) {
+            i += step
+            continue
+        }
+        if is_dash_variant(cp) {
+            out.push_byte(45u8)
+            i += step
+            continue
+        }
+        if cp >= 0xFF01u32 && cp <= 0xFF5Eu32 {
+            out.push_byte((cp - 0xFEE0u32).to_u8())
+            i += step
+            continue
+        }
+        if is_unicode_space(cp) {
+            out.push_byte(32u8)
+            i += step
+            continue
+        }
+        if cp == 0x00B9u32 { out.push_byte(49u8); i += step; continue }
+        if cp == 0x00B2u32 { out.push_byte(50u8); i += step; continue }
+        if cp == 0x00B3u32 { out.push_byte(51u8); i += step; continue }
+        if cp == 0x2070u32 { out.push_byte(48u8); i += step; continue }
+        if cp >= 0x2074u32 && cp <= 0x2079u32 {
+            out.push_byte((48u32 + (cp - 0x2070u32)).to_u8())
+            i += step
+            continue
+        }
+        if cp >= 0x2080u32 && cp <= 0x2089u32 {
+            out.push_byte((48u32 + (cp - 0x2080u32)).to_u8())
+            i += step
+            continue
+        }
+        if cp >= 0x2460u32 && cp <= 0x2468u32 {
+            out.push_byte((49u32 + (cp - 0x2460u32)).to_u8())
+            i += step
+            continue
+        }
+        if cp == 0xFE50u32 { out.push_byte(44u8); i += step; continue }
+        if cp == 0xFE52u32 { out.push_byte(46u8); i += step; continue }
+        if cp == 0xFE54u32 { out.push_byte(59u8); i += step; continue }
+        if cp == 0xFE55u32 { out.push_byte(58u8); i += step; continue }
+        if (cp >= 0x2160u32 && cp <= 0x217Fu32) || (cp >= 0xFB00u32 && cp <= 0xFB06u32) {
+            let compat = nfkc_compat_str(cp)
+            if !compat.is_empty() {
+                out.push_str(compat)
+                i += step
+                continue
+            }
+        }
+        out.push_bytes(src[i..i + step])
+        i += step
+    }
+}
+
+/// Normalizes `src` into a stack buffer when small enough, returning length (`0` if empty, `> out.len()` on overflow).
+pub fn normalize_intake_stack(src: [u8], mut dst: [u8]) -> u64 {
+    if is_pure_ascii(src) {
+        if src.len() > dst.len() {
+            return dst.len() + 1
+        }
+        if src.len() > 0 {
+            let _ = std.slice.copy_bytes(mut dst[0..src.len()], src)
+        }
+        return src.len()
+    }
+    let n = src.len()
+    let i: u64 = 0
+    let w: u64 = 0
+    while i < n {
+        let b0 = src[i]
+        if b0 < 128u8 {
+            if w >= dst.len() { return dst.len() + 1 }
+            dst[w] = b0
+            w += 1
+            i += 1
+            continue
+        }
+        let dec = decode_utf8_at(src, i)
+        let cp = dec.0
+        let step = dec.1
+        if is_invisible_formatting(cp) {
+            i += step
+            continue
+        }
+        if is_dash_variant(cp) {
+            if w >= dst.len() { return dst.len() + 1 }
+            dst[w] = 45u8
+            w += 1
+            i += step
+            continue
+        }
+        if cp >= 0xFF01u32 && cp <= 0xFF5Eu32 {
+            if w >= dst.len() { return dst.len() + 1 }
+            dst[w] = (cp - 0xFEE0u32).to_u8()
+            w += 1
+            i += step
+            continue
+        }
+        if is_unicode_space(cp) {
+            if w >= dst.len() { return dst.len() + 1 }
+            dst[w] = 32u8
+            w += 1
+            i += step
+            continue
+        }
+        if cp == 0x00B9u32 || cp == 0x00B2u32 || cp == 0x00B3u32 || cp == 0x2070u32
+            || (cp >= 0x2074u32 && cp <= 0x2079u32)
+            || (cp >= 0x2080u32 && cp <= 0x2089u32)
+        {
+            if w >= dst.len() { return dst.len() + 1 }
+            let d: u8 = if cp == 0x00B9u32 { 49u8 }
+                else if cp == 0x00B2u32 { 50u8 }
+                else if cp == 0x00B3u32 { 51u8 }
+                else if cp == 0x2070u32 { 48u8 }
+                else if cp >= 0x2074u32 && cp <= 0x2079u32 { (48u32 + (cp - 0x2070u32)).to_u8() }
+                else { (48u32 + (cp - 0x2080u32)).to_u8() }
+            dst[w] = d
+            w += 1
+            i += step
+            continue
+        }
+        if cp >= 0x2460u32 && cp <= 0x2468u32 {
+            if w >= dst.len() { return dst.len() + 1 }
+            dst[w] = (49u32 + (cp - 0x2460u32)).to_u8()
+            w += 1
+            i += step
+            continue
+        }
+        if cp == 0xFE50u32 || cp == 0xFE52u32 || cp == 0xFE54u32 || cp == 0xFE55u32 {
+            if w >= dst.len() { return dst.len() + 1 }
+            dst[w] = if cp == 0xFE50u32 { 44u8 }
+                else if cp == 0xFE52u32 { 46u8 }
+                else if cp == 0xFE54u32 { 59u8 }
+                else { 58u8 }
+            w += 1
+            i += step
+            continue
+        }
+        if (cp >= 0x2160u32 && cp <= 0x217Fu32) || (cp >= 0xFB00u32 && cp <= 0xFB06u32) {
+            let compat = nfkc_compat_str(cp)
+            if !compat.is_empty() {
+                let cb: [u8] = compat
+                if w + cb.len() > dst.len() { return dst.len() + 1 }
+                let _ = std.slice.copy_bytes(mut dst[w..w + cb.len()], cb)
+                w += cb.len()
+                i += step
+                continue
+            }
+        }
+        if w + step > dst.len() { return dst.len() + 1 }
+        let _ = std.slice.copy_bytes(mut dst[w..w + step], src[i..i + step])
+        w += step
+        i += step
+    }
+    w
+}

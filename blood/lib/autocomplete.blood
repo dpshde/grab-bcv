@@ -1,0 +1,455 @@
+/// Type-ahead autocomplete engine (`src/autocomplete.ts`).
+/// Zero `std.Unsafe`, exact scoring & ranking parity.
+namespace grab_bcv
+
+@derive(Copy, Eq)
+pub enum AutocompleteKind {
+    Book,
+    Chapter,
+    Verse,
+    Range,
+}
+
+pub fn autocomplete_kind_str(k: AutocompleteKind) -> str {
+    match k {
+        .Book => "book"
+        .Chapter => "chapter"
+        .Verse => "verse"
+        .Range => "range"
+    }
+}
+
+@derive(Eq)
+pub struct AutocompleteSuggestion {
+    pub label: str,
+    pub insert_text: str,
+    pub canonical: str,
+    pub kind: AutocompleteKind,
+}
+
+@derive(Copy)
+struct AcChapterCtx {
+    book: BookIdx,
+    chapter: u16,
+}
+
+struct AcVerseCtx {
+    book: BookIdx,
+    chapter: u16,
+    verse_prefix: str,
+}
+
+struct AcRangeCtx {
+    book: BookIdx,
+    chapter: u16,
+    start_verse: u16,
+    end_prefix: str,
+}
+
+fn clamp_ac_limit(limit: i64) -> u64 {
+    if limit <= 0 { return 8u64 }
+    if limit > 50 { return 50u64 }
+    limit.to_u64()
+}
+
+fn normalize_ac_input(src: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    let tmp = std.bytes.Bytes.with_capacity(src.len())
+    // Normalize dashes [‐‑‒–—] (U+2010..U+2014) -> '-'
+    let i: u64 = 0
+    while i < src.len() {
+        let b = src[i]
+        if b < 128u8 {
+            tmp.push_byte(b)
+            i += 1
+        } else {
+            let dec = decode_utf8_at(src, i)
+            let cp = dec.0
+            let step = dec.1
+            if cp >= 0x2010u32 && cp <= 0x2014u32 {
+                tmp.push_byte(45u8)
+            } else {
+                tmp.push_bytes(src[i..i + step])
+            }
+            i += step
+        }
+    }
+    let t = trim_ascii_slice(tmp.view_of())
+    let prev_space = false
+    let j: u64 = 0
+    while j < t.len() {
+        let b = t[j]
+        if is_ascii_space(b) {
+            if !prev_space {
+                out.push_byte(32u8)
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+        j += 1
+    }
+}
+
+fn parse_ac_book_chapter(book_raw: [u8], ch_raw: [u8]) -> Option<AcChapterCtx> {
+    let .Some(book) = resolve_book_alias(book_raw) else { return .None }
+    if !is_all_digits(ch_raw) { return .None }
+    let ch = parse_positive_u64(ch_raw)
+    if ch == 0u64 || ch > get_chapter_count(book).to_u64() {
+        return .None
+    }
+    .Some(AcChapterCtx { book, chapter: ch.to_u16() })
+}
+
+fn parse_ac_verse_ctx(s: [u8]) -> Option<AcVerseCtx> {
+    // Patterns:
+    // 1) ^(.+?)\s+(\d+)\s*[:.]\s*(\d*)$
+    // 2) ^(.+?)\s*[./]\s*(\d+)\s*[:.]\s*(\d*)$
+    // 3) ^([1-3]?[a-zA-Z]+)(\d+)\s*[:.]\s*(\d*)$
+    let n = s.len()
+    if n < 3 { return .None }
+    let vp_start = n
+    while vp_start > 0 && is_ascii_digit(s[vp_start - 1]) {
+        vp_start -= 1
+    }
+    let p = vp_start
+    while p > 0 && is_ascii_space(s[p - 1]) { p -= 1 }
+    if p == 0 || (s[p - 1] != 58u8 && s[p - 1] != 46u8) {
+        return .None
+    }
+    let q = p - 1
+    while q > 0 && is_ascii_space(s[q - 1]) { q -= 1 }
+    if q == 0 || !is_ascii_digit(s[q - 1]) {
+        return .None
+    }
+    let ch_end = q
+    let ch_start = ch_end
+    while ch_start > 0 && is_ascii_digit(s[ch_start - 1]) {
+        ch_start -= 1
+    }
+    let ch_raw = s[ch_start..ch_end]
+    let vp_str = std.text.from_utf8_lossy(s[vp_start..n])
+
+    // Try pattern 1: \s+ before ch
+    let r = ch_start
+    while r > 0 && is_ascii_space(s[r - 1]) { r -= 1 }
+    if r < ch_start && r > 0 {
+        if parse_ac_book_chapter(s[0..r], ch_raw) is .Some(bc) {
+            return .Some(AcVerseCtx { book: bc.book, chapter: bc.chapter, verse_prefix: vp_str })
+        }
+    }
+
+    // Try pattern 2: \s*[./]\s* before ch
+    if r > 0 && (s[r - 1] == 46u8 || s[r - 1] == 47u8) {
+        let b_end = r - 1
+        while b_end > 0 && is_ascii_space(s[b_end - 1]) { b_end -= 1 }
+        if b_end > 0 {
+            if parse_ac_book_chapter(s[0..b_end], ch_raw) is .Some(bc) {
+                return .Some(AcVerseCtx { book: bc.book, chapter: bc.chapter, verse_prefix: vp_str })
+            }
+        }
+    }
+
+    // Try pattern 3: ^([1-3]?[a-zA-Z]+)(\d+)...
+    if ch_start > 0 {
+        let k: u64 = 0
+        if s[0] >= 49u8 && s[0] <= 51u8 { k = 1 }
+        let a_start = k
+        while k < ch_start && is_ascii_alpha(s[k]) { k += 1 }
+        if k == ch_start && k > a_start {
+            if parse_ac_book_chapter(s[0..ch_start], ch_raw) is .Some(bc) {
+                return .Some(AcVerseCtx { book: bc.book, chapter: bc.chapter, verse_prefix: vp_str })
+            }
+        }
+    }
+    .None
+}
+
+fn parse_ac_range_ctx(s: [u8]) -> Option<AcRangeCtx> {
+    // Match `^(.*?)-\s*(\d*)$` (note: first/lazy '-' whose right is `\s*\d*`)
+    let n = s.len()
+    let ep_start = n
+    while ep_start > 0 && is_ascii_digit(s[ep_start - 1]) {
+        ep_start -= 1
+    }
+    let p = ep_start
+    while p > 0 && is_ascii_space(s[p - 1]) { p -= 1 }
+    if p == 0 || s[p - 1] != 45u8 {
+        return .None
+    }
+    let left_raw = trim_ascii_slice(s[0..p - 1])
+    if left_raw.is_empty() { return .None }
+    let .Some(left) = parse_ac_verse_ctx(left_raw) else { return .None }
+    if left.verse_prefix.is_empty() { return .None }
+    let vp_b: [u8] = left.verse_prefix
+    let start_v = parse_positive_u64(vp_b)
+    if start_v == 0u64 { return .None }
+    let .Some(max_v) = get_verse_count(left.book, left.chapter.to_i64()) else { return .None }
+    if start_v > max_v.to_u64() { return .None }
+
+    let ep_slice = s[ep_start..n]
+    if !ep_slice.is_empty() && parse_positive_u64(ep_slice) == 0u64 {
+        return .None
+    }
+    .Some(AcRangeCtx {
+        book: left.book,
+        chapter: left.chapter,
+        start_verse: start_v.to_u16(),
+        end_prefix: std.text.from_utf8_lossy(ep_slice),
+    })
+}
+
+fn parse_ac_chapter_ctx(s: [u8]) -> Option<AcChapterCtx> {
+    let n = s.len()
+    if n < 2 || !is_ascii_digit(s[n - 1]) { return .None }
+    let ch_start = n
+    while ch_start > 0 && is_ascii_digit(s[ch_start - 1]) { ch_start -= 1 }
+    let ch_raw = s[ch_start..n]
+    let r = ch_start
+    while r > 0 && is_ascii_space(s[r - 1]) { r -= 1 }
+
+    // Pattern 1: ^(.+?)\s*[./]\s*(\d+)$
+    if r > 0 && (s[r - 1] == 46u8 || s[r - 1] == 47u8) {
+        let b_end = r - 1
+        while b_end > 0 && is_ascii_space(s[b_end - 1]) { b_end -= 1 }
+        if b_end > 0 {
+            if parse_ac_book_chapter(s[0..b_end], ch_raw) is .Some(bc) {
+                return .Some(bc)
+            }
+        }
+    }
+
+    // Pattern 2: ^(.+?)\s+(\d+)$
+    if r < ch_start && r > 0 {
+        if parse_ac_book_chapter(s[0..r], ch_raw) is .Some(bc) {
+            return .Some(bc)
+        }
+    }
+
+    // Pattern 3: ^([1-3]?[a-zA-Z]+)(\d+)$
+    if ch_start > 0 {
+        let k: u64 = 0
+        if s[0] >= 49u8 && s[0] <= 51u8 { k = 1 }
+        let a_start = k
+        while k < ch_start && is_ascii_alpha(s[k]) { k += 1 }
+        if k == ch_start && k > a_start {
+            if parse_ac_book_chapter(s[0..ch_start], ch_raw) is .Some(bc) {
+                return .Some(bc)
+            }
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+struct BookCand {
+    book: u8,
+    score: u8,
+    shortest_len: u8,
+}
+
+fn suggest_books(input: [u8], limit: u64) -> Vec<AutocompleteSuggestion> {
+    let out: Vec<AutocompleteSuggestion> = []
+    let key_buf: [u8; 64] = [0u8; 64]
+    let kr = to_alias_key_into(input, mut key_buf)
+    if kr.0 == 0 || kr.1 { return out }
+    let key = key_buf[0..kr.0]
+
+    let cands: Vec<BookCand> = Vec.with_capacity<BookCand>(16)
+    let b: u64 = 0
+    while b < 66 {
+        let name_key: [u8] = BOOK_NAME_KEYS[b]
+        let score: u8 = 255u8
+        let shortest: u8 = 255u8
+        if bytes_eq(name_key, key) {
+            score = 0u8
+            shortest = name_key.len().to_u8()
+        } else if bytes_starts_with(name_key, key) {
+            score = 1u8
+            shortest = name_key.len().to_u8()
+        } else {
+            let a_start = BOOK_ALIAS_OFFSETS[b].to_u64()
+            let a_end = BOOK_ALIAS_OFFSETS[b + 1].to_u64()
+            let ai = a_start
+            while ai < a_end {
+                let ak: [u8] = BOOK_ALIASES_BY_BOOK[ai]
+                if bytes_starts_with(ak, key) {
+                    score = 2u8
+                    let al = ak.len().to_u8()
+                    if al < shortest { shortest = al }
+                }
+                ai += 1
+            }
+        }
+        if score != 255u8 {
+            cands.push(BookCand { book: b.to_u8(), score, shortest_len: shortest })
+        }
+        b += 1
+    }
+
+    // Insertion sort by (score, shortest_len, OSIS_BOOK_NAMES[book])
+    let i: u64 = 1
+    while i < cands.len() {
+        let cur = cands[i]
+        let j = i
+        while j > 0 {
+            let prev = cands[j - 1]
+            let swap = if cur.score != prev.score {
+                cur.score < prev.score
+            } else if cur.shortest_len != prev.shortest_len {
+                cur.shortest_len < prev.shortest_len
+            } else {
+                let cn: [u8] = OSIS_BOOK_NAMES[cur.book.to_u64()]
+                let pn: [u8] = OSIS_BOOK_NAMES[prev.book.to_u64()]
+                std.bytes.cmp(cn, pn) is .Less
+            }
+            if !swap { break }
+            cands[j] = prev
+            j -= 1
+        }
+        cands[j] = cur
+        i += 1
+    }
+
+    let count = if cands.len() < limit { cands.len() } else { limit }
+    let k: u64 = 0
+    while k < count {
+        let bi = cands[k].book.to_u64()
+        let name = OSIS_BOOK_NAMES[bi]
+        out.push(AutocompleteSuggestion {
+            label: name.clone(),
+            insert_text: name,
+            canonical: OSIS_BOOK_CODES[bi],
+            kind: .Book,
+        })
+        k += 1
+    }
+    out
+}
+
+fn u64_decimal_starts_with(val: u64, prefix: [u8]) -> bool {
+    if prefix.is_empty() { return true }
+    let buf: [u8; 24] = [0u8; 24]
+    let end = std.text.write_decimal(mut buf, 0, val)
+    bytes_starts_with(buf[0..end], prefix)
+}
+
+pub fn autocomplete_passage(input: [u8], limit_in: i64) -> Vec<AutocompleteSuggestion> {
+    let norm = std.bytes.Bytes.with_capacity(input.len())
+    normalize_ac_input(input, mut norm)
+    let s = norm.view_of()
+    if s.is_empty() {
+        return []
+    }
+    let limit = clamp_ac_limit(limit_in)
+
+    if parse_ac_range_ctx(s) is .Some(rc) {
+        let out: Vec<AutocompleteSuggestion> = Vec.with_capacity<AutocompleteSuggestion>(limit)
+        let .Some(max_v) = get_verse_count(rc.book, rc.chapter.to_i64()) else { return out }
+        let name = OSIS_BOOK_NAMES[rc.book.to_u64()]
+        let code = OSIS_BOOK_CODES[rc.book.to_u64()]
+        let ep: [u8] = rc.end_prefix
+        let v = rc.start_verse.to_u64() + 1
+        let max_v64 = max_v.to_u64()
+        let lb = std.bytes.Bytes.with_capacity(32)
+        let cb = std.bytes.Bytes.with_capacity(20)
+        while v <= max_v64 && out.len() < limit {
+            if u64_decimal_starts_with(v, ep) {
+                lb.clear()
+                lb.push_str(name)
+                lb.push_byte(32u8)
+                lb.push_u64(rc.chapter.to_u64())
+                lb.push_byte(58u8)
+                lb.push_u64(rc.start_verse.to_u64())
+                lb.push_byte(45u8)
+                lb.push_u64(v)
+                let label = std.text.from_utf8_lossy(lb.view_of())
+
+                cb.clear()
+                cb.push_str(code)
+                cb.push_byte(46u8)
+                cb.push_u64(rc.chapter.to_u64())
+                cb.push_byte(46u8)
+                cb.push_u64(rc.start_verse.to_u64())
+                cb.push_byte(45u8)
+                cb.push_u64(v)
+                let canonical = std.text.from_utf8_lossy(cb.view_of())
+
+                out.push(AutocompleteSuggestion {
+                    label: label.clone(),
+                    insert_text: label,
+                    canonical,
+                    kind: .Range,
+                })
+            }
+            v += 1
+        }
+        return out
+    }
+
+    if parse_ac_verse_ctx(s) is .Some(vc) {
+        let out: Vec<AutocompleteSuggestion> = Vec.with_capacity<AutocompleteSuggestion>(limit)
+        let .Some(max_v) = get_verse_count(vc.book, vc.chapter.to_i64()) else { return out }
+        let name = OSIS_BOOK_NAMES[vc.book.to_u64()]
+        let code = OSIS_BOOK_CODES[vc.book.to_u64()]
+        let vp: [u8] = vc.verse_prefix
+        let v: u64 = 1
+        let max_v64 = max_v.to_u64()
+        let lb = std.bytes.Bytes.with_capacity(32)
+        let cb = std.bytes.Bytes.with_capacity(20)
+        while v <= max_v64 && out.len() < limit {
+            if u64_decimal_starts_with(v, vp) {
+                lb.clear()
+                lb.push_str(name)
+                lb.push_byte(32u8)
+                lb.push_u64(vc.chapter.to_u64())
+                lb.push_byte(58u8)
+                lb.push_u64(v)
+                let label = std.text.from_utf8_lossy(lb.view_of())
+
+                cb.clear()
+                cb.push_str(code)
+                cb.push_byte(46u8)
+                cb.push_u64(vc.chapter.to_u64())
+                cb.push_byte(46u8)
+                cb.push_u64(v)
+                let canonical = std.text.from_utf8_lossy(cb.view_of())
+
+                out.push(AutocompleteSuggestion {
+                    label: label.clone(),
+                    insert_text: label,
+                    canonical,
+                    kind: .Verse,
+                })
+            }
+            v += 1
+        }
+        return out
+    }
+
+    if parse_ac_chapter_ctx(s) is .Some(cc) {
+        let lb = std.bytes.Bytes.with_capacity(32)
+        lb.push_str(OSIS_BOOK_NAMES[cc.book.to_u64()])
+        lb.push_byte(32u8)
+        lb.push_u64(cc.chapter.to_u64())
+        let label = std.text.from_utf8_lossy(lb.view_of())
+
+        let cb = std.bytes.Bytes.with_capacity(16)
+        cb.push_str(OSIS_BOOK_CODES[cc.book.to_u64()])
+        cb.push_byte(46u8)
+        cb.push_u64(cc.chapter.to_u64())
+        let canonical = std.text.from_utf8_lossy(cb.view_of())
+
+        let out: Vec<AutocompleteSuggestion> = Vec.with_capacity<AutocompleteSuggestion>(1)
+        out.push(AutocompleteSuggestion {
+            label: label.clone(),
+            insert_text: label,
+            canonical,
+            kind: .Chapter,
+        })
+        return out
+    }
+
+    suggest_books(s, limit)
+}

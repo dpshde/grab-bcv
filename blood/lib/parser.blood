@@ -1,0 +1,1352 @@
+/// Core Bible passage types, natural-language & OSIS reference parser, cap validation,
+/// British citation support, and canonicalization.
+/// Zero `std.Unsafe`, zero heap allocations on valid/invalid stack-sized inputs.
+namespace grab_bcv
+
+@derive(Copy, Eq)
+pub struct PassagePart {
+    pub book: BookIdx,
+    pub chapter: u16,
+    pub verse: u16, // 0 = omitted (chapter-only)
+}
+
+@derive(Copy, Eq)
+pub enum PassageRangeType {
+    Single,
+    Chapter,
+    SameChapter,
+    ChapterRange,
+    CrossReference,
+}
+
+pub fn range_type_str(rt: PassageRangeType) -> str {
+    match rt {
+        .Single => "single"
+        .Chapter => "chapter"
+        .SameChapter => "same_chapter"
+        .ChapterRange => "chapter_range"
+        .CrossReference => "cross_reference"
+    }
+}
+
+@derive(Copy, Eq)
+pub struct ParsedPassage {
+    pub start: PassagePart,
+    pub end: PassagePart,
+    pub range_type: PassageRangeType,
+}
+
+@derive(Copy, Eq)
+pub enum PassageErrorCode {
+    Empty,
+    InvalidFormat,
+    InvalidBook,
+    InvalidNumber,
+    ReversedRange,
+}
+
+pub fn error_code_str(code: PassageErrorCode) -> str {
+    match code {
+        .Empty => "EMPTY"
+        .InvalidFormat => "INVALID_FORMAT"
+        .InvalidBook => "INVALID_BOOK"
+        .InvalidNumber => "INVALID_NUMBER"
+        .ReversedRange => "REVERSED_RANGE"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum CapErrorDetails {
+    None,
+    ChapterCap { book: BookIdx, max_chapter: u16, attempted_chapter: u64 },
+    VerseCap { book: BookIdx, chapter: u16, max_verse: u16, attempted_verse: u64 },
+}
+
+@derive(Copy, Eq)
+pub enum ParseErrorKind {
+    Empty,
+    InvalidFormat,
+    UnknownBook,
+    InvalidNumber,
+    ReversedRange,
+    ChapterCap,
+    VerseCap,
+    ListRequiresMultiple,
+}
+
+@derive(Eq)
+pub struct PassageParseError {
+    pub code: PassageErrorCode,
+    pub kind: ParseErrorKind,
+    pub details: CapErrorDetails,
+    pub raw_book: str, // populated only for UnknownBook
+}
+
+pub fn err_empty() -> PassageParseError {
+    PassageParseError {
+        code: .Empty,
+        kind: .Empty,
+        details: .None,
+        raw_book: "",
+    }
+}
+
+pub fn err_invalid_format() -> PassageParseError {
+    PassageParseError {
+        code: .InvalidFormat,
+        kind: .InvalidFormat,
+        details: .None,
+        raw_book: "",
+    }
+}
+
+pub fn err_list_requires_multiple() -> PassageParseError {
+    PassageParseError {
+        code: .InvalidFormat,
+        kind: .ListRequiresMultiple,
+        details: .None,
+        raw_book: "",
+    }
+}
+
+pub fn err_invalid_number() -> PassageParseError {
+    PassageParseError {
+        code: .InvalidNumber,
+        kind: .InvalidNumber,
+        details: .None,
+        raw_book: "",
+    }
+}
+
+pub fn err_reversed_range() -> PassageParseError {
+    PassageParseError {
+        code: .ReversedRange,
+        kind: .ReversedRange,
+        details: .None,
+        raw_book: "",
+    }
+}
+
+pub fn err_unknown_book(raw: [u8]) -> PassageParseError {
+    let s = std.text.from_utf8_lossy(raw)
+    PassageParseError {
+        code: .InvalidBook,
+        kind: .UnknownBook,
+        details: .None,
+        raw_book: s,
+    }
+}
+
+pub fn err_chapter_cap(book: BookIdx, max_chapter: u16, attempted: u64) -> PassageParseError {
+    PassageParseError {
+        code: .InvalidFormat,
+        kind: .ChapterCap,
+        details: .ChapterCap { book, max_chapter, attempted_chapter: attempted },
+        raw_book: "",
+    }
+}
+
+pub fn err_verse_cap(book: BookIdx, chapter: u16, max_verse: u16, attempted: u64) -> PassageParseError {
+    PassageParseError {
+        code: .InvalidFormat,
+        kind: .VerseCap,
+        details: .VerseCap { book, chapter, max_verse, attempted_verse: attempted },
+        raw_book: "",
+    }
+}
+
+/// Formats the exact error message string matching TypeScript `PassageParseError.message`.
+pub fn write_error_message(err: PassageParseError, mut out: std.bytes.Bytes) {
+    match err.kind {
+        .Empty => out.push_str("Passage is required.")
+        .InvalidFormat => out.push_str("Use references like JHN.3, JHN.3.16, John 3:16-18, or JHN.3.16-JHN.4.2.")
+        .ListRequiresMultiple => out.push_str("Use { multiple: true } for same-chapter verse lists.")
+        .InvalidNumber => out.push_str("Chapter and verse must be positive integers.")
+        .ReversedRange => out.push_str("Passage range end must be greater than or equal to start.")
+        .UnknownBook => {
+            out.push_str("Unknown book code: ")
+            out.push_str(err.raw_book)
+            out.push_byte(46u8)
+        }
+        .ChapterCap => {
+            match err.details {
+                .ChapterCap { book, max_chapter, .. } => {
+                    out.push_str(OSIS_BOOK_NAMES[book.to_u64()])
+                    out.push_str(" has ")
+                    out.push_u64(max_chapter.to_u64())
+                    if max_chapter == 1u16 {
+                        out.push_str(" chapter.")
+                    } else {
+                        out.push_str(" chapters.")
+                    }
+                }
+                _ => out.push_str("Use references like JHN.3, JHN.3.16, John 3:16-18, or JHN.3.16-JHN.4.2.")
+            }
+        }
+        .VerseCap => {
+            match err.details {
+                .VerseCap { book, chapter, max_verse, .. } => {
+                    out.push_str(OSIS_BOOK_NAMES[book.to_u64()])
+                    out.push_byte(32u8)
+                    out.push_u64(chapter.to_u64())
+                    out.push_str(" has ")
+                    out.push_u64(max_verse.to_u64())
+                    if max_verse == 1u16 {
+                        out.push_str(" verse.")
+                    } else {
+                        out.push_str(" verses.")
+                    }
+                }
+                _ => out.push_str("Use references like JHN.3, JHN.3.16, John 3:16-18, or JHN.3.16-JHN.4.2.")
+            }
+        }
+    }
+}
+
+/// Checks `/\d\s*[,;]\s*\d/` on already-intake-normalized bytes.
+pub fn has_reference_list_norm(norm: [u8]) -> bool {
+    let n = norm.len()
+    let i: u64 = 0
+    while i < n {
+        if is_ascii_digit(norm[i]) {
+            let j = i + 1
+            while j < n && is_ascii_space(norm[j]) {
+                j += 1
+            }
+            if j < n && (norm[j] == 44u8 || norm[j] == 59u8) {
+                let k = j + 1
+                while k < n && is_ascii_space(norm[k]) {
+                    k += 1
+                }
+                if k < n && is_ascii_digit(norm[k]) {
+                    return true
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Checks `hasReferenceList` on raw UTF-8 bytes (including full-width `,` / `;` / digits).
+pub fn has_reference_list_bytes(raw: [u8]) -> bool {
+    if is_pure_ascii(raw) {
+        return has_reference_list_norm(raw)
+    }
+    let buf = std.bytes.Bytes.with_capacity(raw.len())
+    normalize_intake_into(raw, mut buf)
+    has_reference_list_norm(buf.view_of())
+}
+
+/// Parses a positive base-10 integer from ASCII digits. Returns `0` on invalid/overflow/zero.
+pub fn parse_positive_u64(digits: [u8]) -> u64 {
+    if digits.is_empty() {
+        return 0u64
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() {
+        let b = digits[i]
+        if !is_ascii_digit(b) {
+            return 0u64
+        }
+        if val > 1000000000000u64 {
+            return 1000000000000u64
+        }
+        val = val * 10u64 + (b - 48u8).to_u64()
+        i += 1
+    }
+    val
+}
+
+fn is_all_digits(s: [u8]) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        if !is_ascii_digit(s[i]) { return false }
+        i += 1
+    }
+    true
+}
+
+fn is_single_insertion_away(shorter: [u8], longer: [u8]) -> bool {
+    if longer.len() != shorter.len() + 1 {
+        return false
+    }
+    let i: u64 = 0
+    let j: u64 = 0
+    let skipped = false
+    while i < shorter.len() && j < longer.len() {
+        if shorter[i] == longer[j] {
+            i += 1
+            j += 1
+            continue
+        }
+        if skipped {
+            return false
+        }
+        skipped = true
+        j += 1
+    }
+    true
+}
+
+fn resolve_chapter_fallback_book_alias(
+    book_raw: [u8],
+    chapter: u64,
+    primary_book: BookIdx
+) -> Option<BookIdx> {
+    let key_buf: [u8; 64] = [0u8; 64]
+    let kr = to_alias_key_into(book_raw, mut key_buf)
+    let key_len = kr.0
+    if key_len < 3 || kr.1 {
+        return .None
+    }
+    let key = key_buf[0..key_len]
+
+    let best_delta: [u8; 66] = [255u8; 66]
+    let any_hit = false
+
+    let .Some(bucket) = char_bucket(key[0]) else { return .None }
+    let idx = ALIAS_BUCKET_OFFSETS[bucket].to_u64()
+    let hi = ALIAS_BUCKET_OFFSETS[bucket + 1].to_u64()
+    while idx < hi {
+        let osis_u8 = ALIAS_BOOKS[idx]
+        if osis_u8.to_u64() != primary_book.to_u64() {
+            let alias_key: [u8] = ALIAS_KEYS[idx]
+            let is_prefix = bytes_starts_with(alias_key, key) || bytes_starts_with(key, alias_key)
+            let is_one_edit = !is_prefix
+                && alias_key.len() >= 4
+                && alias_key[0] == key[0]
+                && alias_key[1] == key[1]
+                && is_single_insertion_away(key, alias_key)
+            if is_prefix || is_one_edit {
+                if chapter <= BOOK_CHAPTER_COUNTS[osis_u8.to_u64()].to_u64() {
+                    let delta = if alias_key.len() >= key.len() {
+                        (alias_key.len() - key.len()).to_u8()
+                    } else {
+                        (key.len() - alias_key.len()).to_u8()
+                    }
+                    let b = osis_u8.to_u64()
+                    if delta < best_delta[b] {
+                        best_delta[b] = delta
+                        any_hit = true
+                    }
+                }
+            }
+        }
+        idx += 1
+    }
+
+    if !any_hit {
+        return .None
+    }
+
+    let win_book: u8 = 0u8
+    let win_delta: u8 = 255u8
+    let tied = false
+    let b: u64 = 0
+    while b < 66 {
+        let d = best_delta[b]
+        if d != 255u8 {
+            if d < win_delta {
+                win_book = b.to_u8()
+                win_delta = d
+                tied = false
+            } else if d == win_delta {
+                tied = true
+            }
+        }
+        b += 1
+    }
+    if win_delta == 255u8 || tied {
+        return .None
+    }
+    .Some(BookIdx(win_book))
+}
+
+/// Zero-allocation slice version of `normalize_natural_token_norm`.
+/// Returns written length (`> dst.len()` on overflow).
+priv fn normalize_natural_token_slice(norm: [u8], mut dst: [u8]) -> u64 {
+    let t = trim_ascii_slice(norm)
+    if t.is_empty() {
+        return 0u64
+    }
+    let end = t.len()
+    let scan = end
+    if scan > 0 && t[scan - 1] == 46u8 {
+        scan -= 1
+    }
+    let f_count: u64 = 0
+    while scan > 0 && f_count < 2 && (t[scan - 1] == 102u8 || t[scan - 1] == 70u8) {
+        scan -= 1
+        f_count += 1
+    }
+    if f_count == 1 || f_count == 2 {
+        while scan > 0 && is_ascii_space(t[scan - 1]) {
+            scan -= 1
+        }
+        if scan > 0 && is_ascii_digit(t[scan - 1]) {
+            end = scan
+        }
+    }
+    let slice = t[0..end]
+    let w: u64 = 0
+    let i: u64 = 0
+    let prev_space = false
+    while i < slice.len() {
+        let b = slice[i]
+        if is_ascii_space(b) || b == 44u8 || b == 59u8 {
+            if !prev_space {
+                if w >= dst.len() { return dst.len() + 1 }
+                dst[w] = 32u8
+                w += 1
+                prev_space = true
+            }
+        } else {
+            if w >= dst.len() { return dst.len() + 1 }
+            dst[w] = b
+            w += 1
+            prev_space = false
+        }
+        i += 1
+    }
+    w
+}
+
+/// Zero-allocation slice version of `normalize_token_norm`.
+priv fn normalize_token_slice(norm: [u8], mut dst: [u8]) -> u64 {
+    let w: u64 = 0
+    let i: u64 = 0
+    let prev_dot = false
+    while i < norm.len() {
+        let b = norm[i]
+        if is_ascii_space(b) {
+            i += 1
+            continue
+        }
+        let c = if b == 58u8 { 46u8 } else { to_ascii_upper(b) }
+        if c == 46u8 {
+            if !prev_dot {
+                if w >= dst.len() { return dst.len() + 1 }
+                dst[w] = 46u8
+                w += 1
+                prev_dot = true
+            }
+        } else {
+            if w >= dst.len() { return dst.len() + 1 }
+            dst[w] = c
+            w += 1
+            prev_dot = false
+        }
+        i += 1
+    }
+    w
+}
+
+/// Checks `normalizeNaturalToken` on intake-normalized bytes into `out`.
+/// 1) trim
+/// 2) strip British "and following" suffix `(\d)\s*ff?\.?\s*$` (keeping `$1`)
+/// 3) replace `[,;]+` with `" "` and collapse `\s+` to `" "` (preserving trailing space if any)
+pub fn normalize_natural_token_norm(norm: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    let t = trim_ascii_slice(norm)
+    if t.is_empty() {
+        return
+    }
+
+    // Check trailing `(\d)\s*ff?\.?\s*$`
+    let end = t.len()
+    let scan = end
+    // trailing spaces already trimmed, check optional '.'
+    if scan > 0 && t[scan - 1] == 46u8 {
+        scan -= 1
+    }
+    let f_count: u64 = 0
+    while scan > 0 && f_count < 2 && (t[scan - 1] == 102u8 || t[scan - 1] == 70u8) {
+        scan -= 1
+        f_count += 1
+    }
+    if f_count == 1 || f_count == 2 {
+        while scan > 0 && is_ascii_space(t[scan - 1]) {
+            scan -= 1
+        }
+        if scan > 0 && is_ascii_digit(t[scan - 1]) {
+            end = scan
+        }
+    }
+
+    let slice = t[0..end]
+    let i: u64 = 0
+    let prev_space = false
+    while i < slice.len() {
+        let b = slice[i]
+        if is_ascii_space(b) || b == 44u8 || b == 59u8 {
+            if !prev_space {
+                out.push_byte(32u8)
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+        i += 1
+    }
+}
+
+/// Writes `normalizeToken` of intake-normalized bytes into `out`:
+/// trim, remove spaces, `:` -> `.`, collapse `..+` -> `.`, uppercase ASCII.
+pub fn normalize_token_norm(norm: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    let i: u64 = 0
+    let prev_dot = false
+    while i < norm.len() {
+        let b = norm[i]
+        if is_ascii_space(b) {
+            i += 1
+            continue
+        }
+        let c = if b == 58u8 { 46u8 } else { to_ascii_upper(b) }
+        if c == 46u8 {
+            if !prev_dot {
+                out.push_byte(46u8)
+                prev_dot = true
+            }
+        } else {
+            out.push_byte(c)
+            prev_dot = false
+        }
+        i += 1
+    }
+}
+
+/// Parses an OSIS reference token `([1-3]?[A-Z]{2,})\.(\d+)(?:\.(\d+))?`.
+fn parse_reference_token(token: [u8]) -> Result<PassagePart, PassageParseError> {
+    let n = token.len()
+    if n < 4 {
+        return .Err(err_invalid_format())
+    }
+    let i: u64 = 0
+    if token[0] >= 49u8 && token[0] <= 51u8 {
+        i = 1
+    }
+    let letters_start = i
+    while i < n && is_ascii_upper(token[i]) {
+        i += 1
+    }
+    if i - letters_start < 2 || i >= n || token[i] != 46u8 {
+        return .Err(err_invalid_format())
+    }
+    let raw_book = token[0..i]
+    i += 1
+    let ch_start = i
+    while i < n && is_ascii_digit(token[i]) {
+        i += 1
+    }
+    if i == ch_start {
+        return .Err(err_invalid_format())
+    }
+    let ch_slice = token[ch_start..i]
+
+    let has_verse = false
+    let v_start: u64 = 0
+    let v_end: u64 = 0
+    if i < n {
+        if token[i] != 46u8 {
+            return .Err(err_invalid_format())
+        }
+        i += 1
+        v_start = i
+        while i < n && is_ascii_digit(token[i]) {
+            i += 1
+        }
+        if i == v_start || i != n {
+            return .Err(err_invalid_format())
+        }
+        v_end = i
+        has_verse = true
+    }
+
+    let .Some(book) = osis_code_to_book_bytes(raw_book) else {
+        return .Err(err_unknown_book(raw_book))
+    }
+
+    let chapter = parse_positive_u64(ch_slice)
+    if chapter == 0u64 {
+        return .Err(err_invalid_number())
+    }
+    let max_ch = get_max_chapter(book)
+    if chapter > max_ch.to_u64() {
+        return .Err(err_chapter_cap(book, max_ch, chapter))
+    }
+
+    if !has_verse {
+        return .Ok(PassagePart { book, chapter: chapter.to_u16(), verse: 0u16 })
+    }
+
+    let verse = parse_positive_u64(token[v_start..v_end])
+    if verse == 0u64 {
+        return .Err(err_invalid_number())
+    }
+    if get_max_verse(book, chapter.to_i64()) is .Some(max_v) {
+        if verse > max_v.to_u64() {
+            return .Err(err_verse_cap(book, chapter.to_u16(), max_v, verse))
+        }
+    }
+    .Ok(PassagePart { book, chapter: chapter.to_u16(), verse: verse.to_u16() })
+}
+
+/// Checks `(/\d/.test(bookRaw.trim().replace(/^[1-3](?:st|nd|rd)?/i, "")))`
+fn has_disallowed_book_digit(book_raw: [u8]) -> bool {
+    let t = trim_ascii_slice(book_raw)
+    let i: u64 = 0
+    if t.len() > 0 && t[0] >= 49u8 && t[0] <= 51u8 {
+        i = 1
+        if i + 2 <= t.len() {
+            let a = to_ascii_lower(t[i])
+            let b = to_ascii_lower(t[i + 1])
+            if (a == 115u8 && b == 116u8) || (a == 110u8 && b == 100u8) || (a == 114u8 && b == 100u8) {
+                i += 2
+            }
+        }
+    }
+    while i < t.len() {
+        if is_ascii_digit(t[i]) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+enum NaturalPartOutcome {
+    Matched(PassagePart),
+    NoMatch,
+    Error(PassageParseError),
+}
+
+fn create_natural_passage_part(book_raw: [u8], ch_raw: [u8], has_v: bool, v_raw: [u8]) -> NaturalPartOutcome {
+    if has_disallowed_book_digit(book_raw) {
+        return .NoMatch
+    }
+    let .Some(primary_book) = resolve_book_alias(book_raw) else {
+        return .NoMatch
+    }
+    let chapter = parse_positive_u64(ch_raw)
+    if chapter == 0u64 {
+        return .NoMatch
+    }
+
+    // Single-chapter bare-verse rule ("Jude 3" -> JUD.1.3, "Jud 5" -> JDG.5)
+    if !has_v && chapter > 1u64 && get_max_chapter(primary_book) == 1u16 {
+        if resolve_chapter_fallback_book_alias(book_raw, chapter, primary_book).is_none() {
+            return create_natural_passage_part(book_raw, "1", true, ch_raw)
+        }
+    }
+
+    let book = primary_book
+    let max_ch = get_max_chapter(book)
+    if chapter > max_ch.to_u64() {
+        match resolve_chapter_fallback_book_alias(book_raw, chapter, primary_book) {
+            .Some(fb) => book = fb
+            .None => return .Error(err_chapter_cap(book, max_ch, chapter))
+        }
+    }
+
+    if !has_v {
+        return .Matched(PassagePart { book, chapter: chapter.to_u16(), verse: 0u16 })
+    }
+
+    let verse = parse_positive_u64(v_raw)
+    if verse == 0u64 {
+        return .NoMatch
+    }
+    if get_max_verse(book, chapter.to_i64()) is .Some(max_v) {
+        if verse > max_v.to_u64() {
+            return .Error(err_verse_cap(book, chapter.to_u16(), max_v, verse))
+        }
+    }
+    .Matched(PassagePart { book, chapter: chapter.to_u16(), verse: verse.to_u16() })
+}
+
+fn parse_natural_reference_norm(norm: [u8]) -> NaturalPartOutcome {
+    let n = norm.len()
+    if n == 0 {
+        return .NoMatch
+    }
+
+    // All 8 patterns end with digits! Fast reject if last byte is not a digit.
+    if !is_ascii_digit(norm[n - 1]) {
+        return .NoMatch
+    }
+    let d2_start = n
+    while d2_start > 0 && is_ascii_digit(norm[d2_start - 1]) {
+        d2_start -= 1
+    }
+    let d2 = norm[d2_start..n]
+
+    // Scan backward from d2_start over spaces to inspect separator
+    let p = d2_start
+    while p > 0 && is_ascii_space(norm[p - 1]) {
+        p -= 1
+    }
+
+    // Patterns 1, 2, 3, 5: two numbers separated by '.', ':', or '/'
+    if p > 0 && (norm[p - 1] == 46u8 || norm[p - 1] == 58u8 || norm[p - 1] == 47u8) {
+        let sep = norm[p - 1]
+        let q = p - 1
+        while q > 0 && is_ascii_space(norm[q - 1]) {
+            q -= 1
+        }
+        if q > 0 && is_ascii_digit(norm[q - 1]) {
+            let d1_end = q
+            let d1_start = d1_end
+            while d1_start > 0 && is_ascii_digit(norm[d1_start - 1]) {
+                d1_start -= 1
+            }
+            let d1 = norm[d1_start..d1_end]
+            let r = d1_start
+            while r > 0 && is_ascii_space(norm[r - 1]) {
+                r -= 1
+            }
+
+            // Pattern 1: ^(.+?)\s*[.]\s*(\d+)\s*[.]\s*(\d+)$
+            if sep == 46u8 && r > 0 && norm[r - 1] == 46u8 {
+                let b_end = r - 1
+                while b_end > 0 && is_ascii_space(norm[b_end - 1]) {
+                    b_end -= 1
+                }
+                if b_end > 0 {
+                    return create_natural_passage_part(norm[0..b_end], d1, true, d2)
+                }
+            }
+
+            // Pattern 2: ^(.+?)\s*\/\s*(\d+)\s*[/:.]\s*(\d+)$
+            if r > 0 && norm[r - 1] == 47u8 {
+                let b_end = r - 1
+                while b_end > 0 && is_ascii_space(norm[b_end - 1]) {
+                    b_end -= 1
+                }
+                if b_end > 0 {
+                    return create_natural_passage_part(norm[0..b_end], d1, true, d2)
+                }
+            }
+
+            // Pattern 3: ^(.+?)\s*(\d+)\s*[:.]\s*(\d+)$ (also subsumes Pattern 5 compactVerse)
+            if (sep == 58u8 || sep == 46u8) && r > 0 {
+                return create_natural_passage_part(norm[0..r], d1, true, d2)
+            }
+        }
+    }
+
+    // Pattern 4: ^(.+?)\s+(\d+)\s+(\d+)$
+    if p < d2_start && p > 0 && is_ascii_digit(norm[p - 1]) {
+        let d1_end = p
+        let d1_start = d1_end
+        while d1_start > 0 && is_ascii_digit(norm[d1_start - 1]) {
+            d1_start -= 1
+        }
+        let r = d1_start
+        while r > 0 && is_ascii_space(norm[r - 1]) {
+            r -= 1
+        }
+        if r < d1_start && r > 0 {
+            return create_natural_passage_part(norm[0..r], norm[d1_start..d1_end], true, d2)
+        }
+    }
+
+    // Pattern 6: ^([1-3]?[a-zA-Z]+)(\d+)$
+    if d2_start > 0 {
+        let k: u64 = 0
+        if norm[0] >= 49u8 && norm[0] <= 51u8 {
+            k = 1
+        }
+        let alpha_start = k
+        while k < d2_start && is_ascii_alpha(norm[k]) {
+            k += 1
+        }
+        if k == d2_start && k > alpha_start {
+            return create_natural_passage_part(norm[0..d2_start], d2, false, "")
+        }
+    }
+
+    // Pattern 7: ^(.+?)\s*[./]\s*(\d+)$
+    if p > 0 && (norm[p - 1] == 46u8 || norm[p - 1] == 47u8) {
+        let b_end = p - 1
+        while b_end > 0 && is_ascii_space(norm[b_end - 1]) {
+            b_end -= 1
+        }
+        if b_end > 0 {
+            return create_natural_passage_part(norm[0..b_end], d2, false, "")
+        }
+    }
+
+    // Pattern 8: ^(.+?)\s+(\d+)$
+    if p < d2_start && p > 0 {
+        return create_natural_passage_part(norm[0..p], d2, false, "")
+    }
+
+    .NoMatch
+}
+
+priv fn parse_natural_reference_raw(raw: [u8]) -> NaturalPartOutcome {
+    if raw.len() <= 128 {
+        let buf: [u8; 128] = [0u8; 128]
+        let n = normalize_natural_token_slice(raw, mut buf)
+        if n <= 128 {
+            return parse_natural_reference_norm(buf[0..n])
+        }
+    }
+    let nat = std.bytes.Bytes.with_capacity(raw.len())
+    normalize_natural_token_norm(raw, mut nat)
+    parse_natural_reference_norm(nat.view_of())
+}
+
+/// Zero-allocation slice version of `normalize_natural_passage_into`.
+priv fn normalize_natural_passage_slice(norm_intake: [u8], mut dst: [u8]) -> (NaturalNormOutcome, u64) {
+    let nat_arr: [u8; 128] = [0u8; 128]
+    let nat_len = normalize_natural_token_slice(norm_intake, mut nat_arr)
+    if nat_len == 0 || nat_len > 128 {
+        return (.NoMatch, 0u64)
+    }
+    let s = nat_arr[0..nat_len]
+
+    let dash_pos: u64 = 0
+    let dash_count: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == 45u8 {
+            dash_count += 1
+            if dash_count == 1 {
+                dash_pos = i
+            } else {
+                return (.NoMatch, 0u64)
+            }
+        }
+        i += 1
+    }
+
+    let w = slice_pos_new()
+    if dash_count == 1 {
+        let left_end = dash_pos
+        while left_end > 0 && is_ascii_space(s[left_end - 1]) { left_end -= 1 }
+        let right_start = dash_pos + 1
+        while right_start < s.len() && is_ascii_space(s[right_start]) { right_start += 1 }
+        let left_raw = s[0..left_end]
+        let right_raw = s[right_start..s.len()]
+        if left_raw.is_empty() || right_raw.is_empty() {
+            return (.NoMatch, 0u64)
+        }
+        let left = match parse_natural_reference_raw(left_raw) {
+            .Matched(p) => p
+            .NoMatch => return (.NoMatch, 0u64)
+            .Error(e) => return (.Error(e), 0u64)
+        }
+        if is_all_digits(right_raw) {
+            out_canonical_part(mut dst, mut w, left)
+            out_byte(mut dst, mut w, 45u8)
+            out_bytes(mut dst, mut w, right_raw)
+            return if w.overflow { (.NoMatch, dst.len() + 1) } else { (.Normalized, w.pos) }
+        }
+        if match_chapter_verse_only(right_raw) is .Some(cv) {
+            let tmp: [u8; 32] = [0u8; 32]
+            let tw = slice_pos_new()
+            out_str(mut tmp, mut tw, OSIS_BOOK_CODES[left.book.to_u64()])
+            out_byte(mut tmp, mut tw, 46u8)
+            out_bytes(mut tmp, mut tw, right_raw[cv.0.0..cv.0.1])
+            out_byte(mut tmp, mut tw, 46u8)
+            out_bytes(mut tmp, mut tw, right_raw[cv.1.0..cv.1.1])
+            if tw.overflow { return (.NoMatch, dst.len() + 1) }
+            let right = match parse_reference_token(tmp[0..tw.pos]) {
+                .Ok(p) => p
+                .Err(e) => return (.Error(e), 0u64)
+            }
+            if left.book == right.book && left.verse > 0u16 && right.verse > 0u16 && left.chapter == right.chapter {
+                out_canonical_part(mut dst, mut w, left)
+                out_byte(mut dst, mut w, 45u8)
+                out_u64(mut dst, mut w, right.verse.to_u64())
+            } else {
+                out_canonical_part(mut dst, mut w, left)
+                out_byte(mut dst, mut w, 45u8)
+                out_canonical_part(mut dst, mut w, right)
+            }
+            return if w.overflow { (.NoMatch, dst.len() + 1) } else { (.Normalized, w.pos) }
+        }
+        let right = match parse_natural_reference_raw(right_raw) {
+            .Matched(p) => p
+            .NoMatch => return (.NoMatch, 0u64)
+            .Error(e) => return (.Error(e), 0u64)
+        }
+        if left.book == right.book && left.verse > 0u16 && right.verse > 0u16 && left.chapter == right.chapter {
+            out_canonical_part(mut dst, mut w, left)
+            out_byte(mut dst, mut w, 45u8)
+            out_u64(mut dst, mut w, right.verse.to_u64())
+        } else if left.book == right.book && left.verse == 0u16 && right.verse == 0u16 {
+            out_canonical_part(mut dst, mut w, left)
+            out_byte(mut dst, mut w, 45u8)
+            out_u64(mut dst, mut w, right.chapter.to_u64())
+        } else {
+            out_canonical_part(mut dst, mut w, left)
+            out_byte(mut dst, mut w, 45u8)
+            out_canonical_part(mut dst, mut w, right)
+        }
+        return if w.overflow { (.NoMatch, dst.len() + 1) } else { (.Normalized, w.pos) }
+    }
+
+    let single = match parse_natural_reference_raw(s) {
+        .Matched(p) => p
+        .NoMatch => return (.NoMatch, 0u64)
+        .Error(e) => return (.Error(e), 0u64)
+    }
+    out_canonical_part(mut dst, mut w, single)
+    if w.overflow { (.NoMatch, dst.len() + 1) } else { (.Normalized, w.pos) }
+}
+
+priv fn finalize_normalized_passage(normalized: [u8]) -> Result<ParsedPassage, PassageParseError> {
+    if normalized.is_empty() {
+        return .Err(err_empty())
+    }
+    let dash_pos: u64 = 0
+    let dash_count: u64 = 0
+    let i: u64 = 0
+    while i < normalized.len() {
+        if normalized[i] == 45u8 {
+            dash_count += 1
+            if dash_count == 1 {
+                dash_pos = i
+            } else {
+                return .Err(err_invalid_format())
+            }
+        }
+        i += 1
+    }
+
+    let start_tok: [u8] = if dash_count == 1 { normalized[0..dash_pos] } else { normalized }
+    let end_tok: [u8] = if dash_count == 1 { normalized[dash_pos + 1..normalized.len()] } else { "" }
+
+    if start_tok.is_empty() || (dash_count == 1 && end_tok.is_empty()) {
+        return .Err(err_invalid_format())
+    }
+
+    let start = match parse_reference_token(start_tok) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+
+    let end = if dash_count == 0 {
+        start
+    } else if is_all_digits(end_tok) {
+        if start.verse > 0u16 {
+            let end_v = parse_positive_u64(end_tok)
+            if end_v == 0u64 {
+                return .Err(err_invalid_number())
+            }
+            if get_max_verse(start.book, start.chapter.to_i64()) is .Some(max_v) {
+                if end_v > max_v.to_u64() {
+                    return .Err(err_verse_cap(start.book, start.chapter, max_v, end_v))
+                }
+            }
+            PassagePart { book: start.book, chapter: start.chapter, verse: end_v.to_u16() }
+        } else {
+            let end_ch = parse_positive_u64(end_tok)
+            if end_ch == 0u64 {
+                return .Err(err_invalid_number())
+            }
+            let max_ch = get_max_chapter(start.book)
+            if end_ch > max_ch.to_u64() {
+                return .Err(err_chapter_cap(start.book, max_ch, end_ch))
+            }
+            PassagePart { book: start.book, chapter: end_ch.to_u16(), verse: 0u16 }
+        }
+    } else {
+        match parse_reference_token(end_tok) {
+            .Ok(p) => p
+            .Err(e) => return .Err(e)
+        }
+    }
+
+    if compare_for_range(start, end) > 0 {
+        return .Err(err_reversed_range())
+    }
+
+    let range_type = compute_range_type(start, end)
+    .Ok(ParsedPassage { start, end, range_type })
+}
+
+fn write_part_canonical(part: PassagePart, mut out: std.bytes.Bytes) {
+    out.push_str(OSIS_BOOK_CODES[part.book.to_u64()])
+    out.push_byte(46u8)
+    out.push_u64(part.chapter.to_u64())
+    if part.verse > 0u16 {
+        out.push_byte(46u8)
+        out.push_u64(part.verse.to_u64())
+    }
+}
+
+/// Checks `^(\d+)\s*[:.]\s*(\d+)$` on `s`. Returns `Some((ch_slice, v_slice))`.
+fn match_chapter_verse_only(s: [u8]) -> Option<((u64, u64), (u64, u64))> {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n && is_ascii_digit(s[i]) {
+        i += 1
+    }
+    if i == 0 || i >= n { return .None }
+    let ch_end = i
+    while i < n && is_ascii_space(s[i]) { i += 1 }
+    if i >= n || (s[i] != 58u8 && s[i] != 46u8) { return .None }
+    i += 1
+    while i < n && is_ascii_space(s[i]) { i += 1 }
+    let v_start = i
+    while i < n && is_ascii_digit(s[i]) { i += 1 }
+    if i == v_start || i != n { return .None }
+    .Some(((0u64, ch_end), (v_start, i)))
+}
+
+enum NaturalNormOutcome {
+    Normalized,
+    NoMatch,
+    Error(PassageParseError),
+}
+
+fn normalize_natural_passage_into(norm_intake: [u8], mut out: std.bytes.Bytes) -> NaturalNormOutcome {
+    let nat = std.bytes.Bytes.with_capacity(norm_intake.len())
+    normalize_natural_token_norm(norm_intake, mut nat)
+    let s = nat.view_of()
+    if s.is_empty() {
+        return .NoMatch
+    }
+
+    // Count '-' dashes in `s` (splitting on `\s*-\s*`)
+    let dash_pos: u64 = 0
+    let dash_count: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == 45u8 {
+            dash_count += 1
+            if dash_count == 1 {
+                dash_pos = i
+            } else {
+                return .NoMatch
+            }
+        }
+        i += 1
+    }
+
+    if dash_count == 1 {
+        let left_end = dash_pos
+        while left_end > 0 && is_ascii_space(s[left_end - 1]) {
+            left_end -= 1
+        }
+        let right_start = dash_pos + 1
+        while right_start < s.len() && is_ascii_space(s[right_start]) {
+            right_start += 1
+        }
+        let left_raw = s[0..left_end]
+        let right_raw = s[right_start..s.len()]
+        if left_raw.is_empty() || right_raw.is_empty() {
+            return .NoMatch
+        }
+
+        let left = match parse_natural_reference_raw(left_raw) {
+            .Matched(p) => p
+            .NoMatch => return .NoMatch
+            .Error(e) => return .Error(e)
+        }
+
+        out.clear()
+        if is_all_digits(right_raw) {
+            write_part_canonical(left, mut out)
+            out.push_byte(45u8)
+            out.push_bytes(right_raw)
+            return .Normalized
+        }
+
+        if match_chapter_verse_only(right_raw) is .Some(cv) {
+            let tmp = std.bytes.Bytes.with_capacity(20)
+            tmp.push_str(OSIS_BOOK_CODES[left.book.to_u64()])
+            tmp.push_byte(46u8)
+            tmp.push_bytes(right_raw[cv.0.0..cv.0.1])
+            tmp.push_byte(46u8)
+            tmp.push_bytes(right_raw[cv.1.0..cv.1.1])
+            let right = match parse_reference_token(tmp.view_of()) {
+                .Ok(p) => p
+                .Err(e) => return .Error(e)
+            }
+            if left.book == right.book && left.verse > 0u16 && right.verse > 0u16 && left.chapter == right.chapter {
+                write_part_canonical(left, mut out)
+                out.push_byte(45u8)
+                out.push_u64(right.verse.to_u64())
+            } else {
+                write_part_canonical(left, mut out)
+                out.push_byte(45u8)
+                write_part_canonical(right, mut out)
+            }
+            return .Normalized
+        }
+
+        let right = match parse_natural_reference_raw(right_raw) {
+            .Matched(p) => p
+            .NoMatch => return .NoMatch
+            .Error(e) => return .Error(e)
+        }
+        if left.book == right.book && left.verse > 0u16 && right.verse > 0u16 && left.chapter == right.chapter {
+            write_part_canonical(left, mut out)
+            out.push_byte(45u8)
+            out.push_u64(right.verse.to_u64())
+        } else if left.book == right.book && left.verse == 0u16 && right.verse == 0u16 {
+            write_part_canonical(left, mut out)
+            out.push_byte(45u8)
+            out.push_u64(right.chapter.to_u64())
+        } else {
+            write_part_canonical(left, mut out)
+            out.push_byte(45u8)
+            write_part_canonical(right, mut out)
+        }
+        return .Normalized
+    }
+
+    // Single piece (no dash)
+    let single = match parse_natural_reference_raw(s) {
+        .Matched(p) => p
+        .NoMatch => return .NoMatch
+        .Error(e) => return .Error(e)
+    }
+    out.clear()
+    write_part_canonical(single, mut out)
+    .Normalized
+}
+
+fn compare_for_range(start: PassagePart, end: PassagePart) -> i64 {
+    let sb = start.book.to_u64().to_i64()
+    let eb = end.book.to_u64().to_i64()
+    if sb != eb {
+        return sb - eb
+    }
+    let sc = start.chapter.to_i64()
+    let ec = end.chapter.to_i64()
+    if sc != ec {
+        return sc - ec
+    }
+    let sv: i64 = if start.verse > 0u16 { start.verse.to_i64() } else { 0i64 }
+    let ev: i64 = if end.verse > 0u16 { end.verse.to_i64() } else { 1000000i64 }
+    sv - ev
+}
+
+pub fn compute_range_type(start: PassagePart, end: PassagePart) -> PassageRangeType {
+    let same_book = start.book == end.book
+    let same_ch = same_book && start.chapter == end.chapter
+    let sv = start.verse > 0u16
+    let ev = end.verse > 0u16
+    if same_ch && sv && ev && start.verse == end.verse {
+        return .Single
+    }
+    if same_ch && !sv && !ev {
+        return .Chapter
+    }
+    if same_ch && sv && ev {
+        return .SameChapter
+    }
+    if same_book && !sv && !ev {
+        return .ChapterRange
+    }
+    .CrossReference
+}
+
+/// Writes the canonical OSIS string of a `ParsedPassage` directly into `out`.
+pub fn write_canonical(p: ParsedPassage, mut out: std.bytes.Bytes) {
+    match p.range_type {
+        .Single => {
+            out.push_str(OSIS_BOOK_CODES[p.start.book.to_u64()])
+            out.push_byte(46u8)
+            out.push_u64(p.start.chapter.to_u64())
+            out.push_byte(46u8)
+            out.push_u64(p.start.verse.to_u64())
+        }
+        .Chapter => {
+            out.push_str(OSIS_BOOK_CODES[p.start.book.to_u64()])
+            out.push_byte(46u8)
+            out.push_u64(p.start.chapter.to_u64())
+        }
+        .SameChapter => {
+            out.push_str(OSIS_BOOK_CODES[p.start.book.to_u64()])
+            out.push_byte(46u8)
+            out.push_u64(p.start.chapter.to_u64())
+            out.push_byte(46u8)
+            out.push_u64(p.start.verse.to_u64())
+            out.push_byte(45u8)
+            out.push_u64(p.end.verse.to_u64())
+        }
+        .ChapterRange => {
+            out.push_str(OSIS_BOOK_CODES[p.start.book.to_u64()])
+            out.push_byte(46u8)
+            out.push_u64(p.start.chapter.to_u64())
+            out.push_byte(45u8)
+            out.push_u64(p.end.chapter.to_u64())
+        }
+        .CrossReference => {
+            write_part_canonical(p.start, mut out)
+            out.push_byte(45u8)
+            write_part_canonical(p.end, mut out)
+        }
+    }
+}
+
+/// Returns the canonical OSIS string (fits in 23-byte SSO `str` for all standard refs!).
+pub fn canonical_string(p: ParsedPassage) -> str {
+    let buf: [u8; 32] = [0u8; 32]
+    let n = write_canonical_slice(p, mut buf)
+    std.text.from_utf8_lossy(buf[0..n])
+}
+
+/// Zero-allocation canonical writer into a caller slice. Returns written byte count (or `> dst.len()` on overflow).
+pub fn write_canonical_slice(p: ParsedPassage, mut dst: [u8]) -> u64 {
+    let w = slice_pos_new()
+    out_canonical(mut dst, mut w, p)
+    if w.overflow { dst.len() + 1 } else { w.pos }
+}
+
+/// Core passage parser with 100% parity with `parsePassage` / `tryParsePassage`.
+/// Uses zero-allocation stack `[u8; 128]` buffers for all inputs `<= 120` bytes and
+/// automatically falls back to heap `Bytes` for arbitrarily long inputs.
+pub fn parse_passage_bytes(input: [u8]) -> Result<ParsedPassage, PassageParseError> {
+    if trim_ascii_slice(input).is_empty() {
+        return .Err(err_empty())
+    }
+
+    if input.len() <= 120 {
+        let intake_arr: [u8; 128] = [0u8; 128]
+        let intake_len = normalize_intake_stack(input, mut intake_arr)
+        if intake_len <= 128 {
+            let intake = intake_arr[0..intake_len]
+            if trim_ascii_slice(intake).is_empty() {
+                return .Err(err_empty())
+            }
+            if has_reference_list_norm(intake) {
+                return .Err(err_invalid_format())
+            }
+            let nat_arr: [u8; 128] = [0u8; 128]
+            let tok_arr: [u8; 128] = [0u8; 128]
+            let nr = normalize_natural_passage_slice(intake, mut nat_arr)
+            match nr.0 {
+                .Error(e) => return .Err(e)
+                .Normalized => {
+                    let tl = normalize_token_slice(nat_arr[0..nr.1], mut tok_arr)
+                    if tl <= 128 {
+                        return finalize_normalized_passage(tok_arr[0..tl])
+                    }
+                }
+                .NoMatch => {
+                    if nr.1 <= 128 {
+                        let tl = normalize_token_slice(intake, mut tok_arr)
+                        if tl <= 128 {
+                            return finalize_normalized_passage(tok_arr[0..tl])
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Heap fallback for very long inputs (> 120 bytes)
+    let intake_buf = std.bytes.Bytes.with_capacity(input.len())
+    normalize_intake_into(input, mut intake_buf)
+    let intake = intake_buf.view_of()
+
+    if trim_ascii_slice(intake).is_empty() {
+        return .Err(err_empty())
+    }
+
+    if has_reference_list_norm(intake) {
+        return .Err(err_invalid_format())
+    }
+
+    let tok_buf = std.bytes.Bytes.with_capacity(intake.len() + 8)
+    let nat_buf = std.bytes.Bytes.with_capacity(intake.len() + 8)
+    match normalize_natural_passage_into(intake, mut nat_buf) {
+        .Normalized => normalize_token_norm(nat_buf.view_of(), mut tok_buf)
+        .NoMatch => normalize_token_norm(intake, mut tok_buf)
+        .Error(e) => return .Err(e)
+    }
+
+    finalize_normalized_passage(tok_buf.view_of())
+}
+
+/// Zero-heap-allocation fast path for `parse_passage_bytes` when input is ASCII & fits in 128 bytes.
+/// Falls back to `parse_passage_bytes` for large or non-ASCII inputs.
+pub fn parse_passage_fast(input: [u8]) -> Result<ParsedPassage, PassageParseError> {
+    let t = trim_ascii_slice(input)
+    if t.is_empty() {
+        return .Err(err_empty())
+    }
+    if is_pure_ascii(t) && t.len() <= 96 {
+        // Fast OSIS direct path: e.g., `JHN.3.16`, `JHN.3.16-18`, `JHN.3`, `JHN.3-4`, `JHN.3.16-JHN.4.2`
+        if !has_reference_list_norm(t) && is_fast_osis_candidate(t) {
+            let dash: u64 = t.len()
+            let dashes: u64 = 0
+            let k: u64 = 0
+            while k < t.len() {
+                if t[k] == 45u8 {
+                    dashes += 1
+                    dash = k
+                }
+                k += 1
+            }
+            if dashes == 0 {
+                if parse_reference_token(t) is .Ok(p) {
+                    let rt = compute_range_type(p, p)
+                    return .Ok(ParsedPassage { start: p, end: p, range_type: rt })
+                }
+            } else if dashes == 1 && dash > 0 && dash + 1 < t.len() {
+                let left_s = t[0..dash]
+                let right_s = t[dash + 1..t.len()]
+                if parse_reference_token(left_s) is .Ok(start) {
+                    if is_all_digits(right_s) {
+                        if start.verse > 0u16 {
+                            let ev = parse_positive_u64(right_s)
+                            if ev > 0u64 {
+                                if get_max_verse(start.book, start.chapter.to_i64()) is .Some(mv) {
+                                    if ev > mv.to_u64() {
+                                        return .Err(err_verse_cap(start.book, start.chapter, mv, ev))
+                                    }
+                                }
+                                let end = PassagePart { book: start.book, chapter: start.chapter, verse: ev.to_u16() }
+                                if compare_for_range(start, end) > 0 {
+                                    return .Err(err_reversed_range())
+                                }
+                                return .Ok(ParsedPassage { start, end, range_type: compute_range_type(start, end) })
+                            }
+                        } else {
+                            let ec = parse_positive_u64(right_s)
+                            if ec > 0u64 {
+                                let mc = get_max_chapter(start.book)
+                                if ec > mc.to_u64() {
+                                    return .Err(err_chapter_cap(start.book, mc, ec))
+                                }
+                                let end = PassagePart { book: start.book, chapter: ec.to_u16(), verse: 0u16 }
+                                if compare_for_range(start, end) > 0 {
+                                    return .Err(err_reversed_range())
+                                }
+                                return .Ok(ParsedPassage { start, end, range_type: compute_range_type(start, end) })
+                            }
+                        }
+                    } else if parse_reference_token(right_s) is .Ok(end) {
+                        if compare_for_range(start, end) > 0 {
+                            return .Err(err_reversed_range())
+                        }
+                        return .Ok(ParsedPassage { start, end, range_type: compute_range_type(start, end) })
+                    }
+                }
+            }
+        }
+    }
+    parse_passage_bytes(input)
+}
+
+@inline
+fn is_fast_osis_candidate(s: [u8]) -> bool {
+    if s.len() < 5 { return false }
+    let b0 = s[0]
+    let valid_start = (b0 >= 65u8 && b0 <= 90u8) || (b0 >= 49u8 && b0 <= 51u8)
+    if !valid_start { return false }
+    s[3] == 46u8
+}

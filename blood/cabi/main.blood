@@ -1,0 +1,265 @@
+/// Standalone native `grab_bcv` CLI and benchmark runner (downstream consumer of `grab_bcv`).
+/// Zero `std.Unsafe`, capability-typed effects (`provide { std.sys.Host }`).
+namespace grab_bcv_cabi
+
+priv fn write_stdout(data: [u8]) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn write_stderr(data: [u8]) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_err_bytes(data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() {
+            let _ = write_stdout("usage: grab_bcv <parse|display|alias|any|find-all|autocomplete|context|para|batch-parse|batch-find|bench> ...\n")
+            return 0u8
+        }
+        let cmd = args[0]
+
+        if cmd == "parse" && args.len() >= 2 {
+            let out = std.bytes.Bytes.with_capacity(64)
+            match grab_bcv.parse_passage(args[1]) {
+                .Ok(p) => {
+                    grab_bcv.write_canonical(p, mut out)
+                    out.push_byte(10u8)
+                    let _ = write_stdout(out.view_of())
+                    return 0u8
+                }
+                .Err(e) => {
+                    grab_bcv.write_error_message(e, mut out)
+                    out.push_byte(10u8)
+                    let _ = write_stderr(out.view_of())
+                    return 1u8
+                }
+            }
+        }
+
+        if cmd == "display" && args.len() >= 2 {
+            let .Ok(p) = grab_bcv.parse_passage(args[1]) else { return 1u8 }
+            let disp = grab_bcv.to_display_ref(p)
+            let out = std.bytes.Bytes.with_capacity(disp.len() + 1)
+            out.push_str(disp)
+            out.push_byte(10u8)
+            let _ = write_stdout(out.view_of())
+            return 0u8
+        }
+
+        if cmd == "para" && args.len() >= 3 {
+            let ch = try { std.num.parse_i64(args[2])? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    std.sys.Stdio.eprintln("invalid chapter")
+                    return 1u8
+                }
+            }
+            let entries = grab_bcv.get_para_data(args[1], ch)
+            let out = std.bytes.Bytes.with_capacity(entries.len() * 12)
+            let i: u64 = 0
+            while i < entries.len() {
+                if i > 0 { out.push_byte(44u8) }
+                out.push_u64(entries[i].verse.to_u64())
+                out.push_byte(58u8)
+                out.push_str(grab_bcv.para_style_name(entries[i].style_id))
+                i += 1
+            }
+            out.push_byte(10u8)
+            let _ = write_stdout(out.view_of())
+            return 0u8
+        }
+
+        if cmd == "alias" && args.len() >= 2 {
+            let .Some(book) = grab_bcv.resolve_book(args[1]) else { return 1u8 }
+            let out = std.bytes.Bytes.with_capacity(8)
+            out.push_str(grab_bcv.book_code(book))
+            out.push_byte(10u8)
+            let _ = write_stdout(out.view_of())
+            return 0u8
+        }
+
+        if cmd == "any" && args.len() >= 2 {
+            let .Some(p) = grab_bcv.find_any_passage(args[1]) else { return 1u8 }
+            let out = std.bytes.Bytes.with_capacity(64)
+            grab_bcv.write_canonical(p, mut out)
+            out.push_byte(10u8)
+            let _ = write_stdout(out.view_of())
+            return 0u8
+        }
+
+        if cmd == "find-all" && args.len() >= 2 {
+            let items = grab_bcv.find_any_passages(args[1])
+            let out = std.bytes.Bytes.with_capacity(128)
+            let i: u64 = 0
+            while i < items.len() {
+                if i > 0 { out.push_byte(44u8) }
+                grab_bcv.write_canonical(items[i], mut out)
+                i += 1
+            }
+            out.push_byte(10u8)
+            let _ = write_stdout(out.view_of())
+            return 0u8
+        }
+
+        if cmd == "autocomplete" && args.len() >= 2 {
+            let limit: i64 = if args.len() >= 3 {
+                try { std.num.parse_i64(args[2])? } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => {
+                        std.sys.Stdio.eprintln("invalid limit")
+                        return 1u8
+                    }
+                }
+            } else {
+                8i64
+            }
+            let items = grab_bcv.autocomplete(args[1], limit)
+            let buf = std.bytes.Bytes.zeroed(4096)
+            let w = grab_bcv.slice_pos_new()
+            out_autocomplete_json(mut buf.slice_mut(0, 4096), mut w, items.view_of())
+            if !w.overflow {
+                let _ = write_stdout(buf.view_range(0, w.pos))
+                let _ = write_stdout("\n")
+                return 0u8
+            }
+            return 2u8
+        }
+
+        if cmd == "context" && args.len() >= 2 {
+            let .Ok(p) = grab_bcv.parse_passage(args[1]) else { return 1u8 }
+            let use_para = args.len() >= 3 && args[2] == "--para"
+            let .Some(ctx) = grab_bcv.get_verse_context(p, grab_bcv.ContextOptions { use_bundled_para_data: use_para }) else { return 1u8 }
+            let out = std.bytes.Bytes.with_capacity(64)
+            grab_bcv.write_format_context(ctx, false, mut out)
+            out.push_byte(10u8)
+            let _ = write_stdout(out.view_of())
+            return 0u8
+        }
+
+        if (cmd == "batch-parse" || cmd == "batch-find") && args.len() >= 2 {
+            let src = try { std.sys.Fs.read(args[1])? } catch {
+                std.sys.IoError { .. } => return 2u8
+            }
+            let sb: [u8] = src.view_of()
+            let out = std.bytes.Bytes.with_capacity(sb.len() + 64)
+            let at: u64 = 0
+            while at < sb.len() {
+                let st = at
+                let en = std.bytes.next_line(sb, mut at)
+                let line = sb[st..en]
+                if cmd == "batch-parse" {
+                    match grab_bcv.parse_passage_fast(line) {
+                        .Ok(p) => grab_bcv.write_canonical(p, mut out)
+                        .Err(_) => out.push_str("ERR")
+                    }
+                } else {
+                    let items = grab_bcv.find_multiple_any_passages(line)
+                    let i: u64 = 0
+                    while i < items.len() {
+                        if i > 0 { out.push_byte(44u8) }
+                        grab_bcv.write_canonical(items[i], mut out)
+                        i += 1
+                    }
+                }
+                out.push_byte(10u8)
+            }
+            let _ = write_stdout(out.view_of())
+            return 0u8
+        }
+
+        if cmd == "bench" && args.len() >= 4 {
+            let mode = args[1]
+            let src = try { std.sys.Fs.read(args[2])? } catch {
+                std.sys.IoError { .. } => return 2u8
+            }
+            let iters = try { std.num.parse_u64(args[3])? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    std.sys.Stdio.eprintln("invalid iters")
+                    return 1u8
+                }
+            }
+            let sb: [u8] = src.view_of()
+
+            let starts: Vec<u64> = []
+            let ends: Vec<u64> = []
+            let at: u64 = 0
+            while at < sb.len() {
+                let st = at
+                let en = std.bytes.next_line(sb, mut at)
+                if en > st {
+                    starts.push(st)
+                    ends.push(en)
+                }
+            }
+            let n_lines = starts.len()
+            let checksum: u64 = 0
+            let t0 = std.perf.now_ns()
+
+            let it: u64 = 0
+            while it < iters {
+                let li: u64 = 0
+                while li < n_lines {
+                    let line = sb[starts[li]..ends[li]]
+                    if mode == "parse" || mode == "fuzzy" {
+                        if grab_bcv.parse_passage_fast(line) is .Ok(p) {
+                            checksum = checksum.wrapping_add(p.start.book.to_u64() + p.start.chapter.to_u64() + p.start.verse.to_u64() + p.end.verse.to_u64())
+                        }
+                    } else if mode == "find-all" {
+                        let items = grab_bcv.find_multiple_any_passages(line)
+                        checksum = checksum.wrapping_add(items.len())
+                        if !items.is_empty() {
+                            checksum = checksum.wrapping_add(items[0].start.book.to_u64() + items[0].start.chapter.to_u64())
+                        }
+                    } else if mode == "share" {
+                        let s = std.text.from_utf8_lossy(line)
+                        if grab_bcv.normalize_shared_passage(grab_bcv.SharePayload { url: s }, "https://route.bible") is .Some(np) {
+                            checksum = checksum.wrapping_add(np.route_url.len())
+                        }
+                    } else if mode == "autocomplete" {
+                        let items = grab_bcv.autocomplete_passage(line, 8i64)
+                        checksum = checksum.wrapping_add(items.len())
+                    } else if mode == "context" {
+                        if grab_bcv.parse_passage_fast(line) is .Ok(p) {
+                            if grab_bcv.get_verse_context(p, grab_bcv.ContextOptions { use_bundled_para_data: true }) is .Some(ctx) {
+                                checksum = checksum.wrapping_add(ctx.total_verses)
+                            }
+                        }
+                    }
+                    li += 1
+                }
+                it += 1
+            }
+
+            let elapsed_ns = std.perf.now_ns() - t0
+            let _ = checksum.black_box()
+            let out = std.bytes.Bytes.with_capacity(128)
+            out.push_str("{\"mode\":\"")
+            out.push_str(mode)
+            out.push_str("\",\"lines\":")
+            out.push_u64(n_lines)
+            out.push_str(",\"iters\":")
+            out.push_u64(iters)
+            out.push_str(",\"ops\":")
+            out.push_u64(n_lines * iters)
+            out.push_str(",\"elapsedNs\":")
+            out.push_u64(elapsed_ns)
+            out.push_str(",\"checksum\":")
+            out.push_u64(checksum)
+            out.push_str("}\n")
+            let _ = write_stdout(out.view_of())
+            return 0u8
+        }
+
+        std.sys.Stdio.eprintln("unknown command")
+        1u8
+    }
+}

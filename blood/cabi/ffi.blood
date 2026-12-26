@@ -1,0 +1,416 @@
+/// 100% safe C-FFI and 0-import WASM export surface wrapping the pure `grab_bcv` library.
+/// Zero `std.Unsafe`: uses Blood's safe `[u8]` / `mut [u8]` slice ABI.
+namespace grab_bcv_cabi
+
+@export("gbcv_is_osis_book_code")
+pub fn gbcv_is_osis_book_code(code: [u8]) -> i32 {
+    if grab_bcv.is_osis_book_code(code) { 1i32 } else { 0i32 }
+}
+
+@export("gbcv_get_chapter_count")
+pub fn gbcv_get_chapter_count(code: [u8]) -> i32 {
+    let .Some(b) = grab_bcv.osis_code_to_book_bytes(code) else { return 0i32 }
+    grab_bcv.get_chapter_count(b).to_i32()
+}
+
+@export("gbcv_get_verse_count")
+pub fn gbcv_get_verse_count(code: [u8], chapter: i32) -> i32 {
+    let .Some(b) = grab_bcv.osis_code_to_book_bytes(code) else { return -1i32 }
+    match grab_bcv.get_verse_count(b, chapter.to_i64()) {
+        .Some(v) => v.to_i32()
+        .None => -1i32
+    }
+}
+
+@export("gbcv_resolve_book_alias")
+pub fn gbcv_resolve_book_alias(raw: [u8], mut out: [u8]) -> i64 {
+    let .Some(b) = grab_bcv.resolve_book_alias(raw) else { return -1i64 }
+    let w = grab_bcv.slice_pos_new()
+    grab_bcv.out_str(mut out, mut w, grab_bcv.OSIS_BOOK_CODES[b.to_u64()])
+    if w.overflow { -2i64 } else { w.pos.to_i64() }
+}
+
+@export("gbcv_parse_passage_canonical")
+pub fn gbcv_parse_passage_canonical(raw: [u8], mut out: [u8]) -> i64 {
+    let .Ok(p) = grab_bcv.parse_passage_fast(raw) else { return -1i64 }
+    let w = grab_bcv.slice_pos_new()
+    grab_bcv.out_canonical(mut out, mut w, p)
+    if w.overflow { -2i64 } else { w.pos.to_i64() }
+}
+
+@export("gbcv_try_parse_passage_json")
+pub fn gbcv_try_parse_passage_json(raw: [u8], mut out: [u8]) -> i64 {
+    let w = grab_bcv.slice_pos_new()
+    match grab_bcv.parse_passage_fast(raw) {
+        .Ok(p) => {
+            grab_bcv.out_str(mut out, mut w, "{\"ok\":true,\"value\":")
+            out_parsed_passage_json(mut out, mut w, p)
+            grab_bcv.out_byte(mut out, mut w, 125u8)
+        }
+        .Err(e) => {
+            grab_bcv.out_str(mut out, mut w, "{\"ok\":false,\"error\":")
+            out_parse_error_json(mut out, mut w, e)
+            grab_bcv.out_byte(mut out, mut w, 125u8)
+        }
+    }
+    if w.overflow { -2i64 } else { w.pos.to_i64() }
+}
+
+@export("gbcv_format_display")
+pub fn gbcv_format_display(raw: [u8], mut out: [u8]) -> i64 {
+    let .Ok(p) = grab_bcv.parse_passage_fast(raw) else { return -1i64 }
+    let w = grab_bcv.slice_pos_new()
+    grab_bcv.out_display_passage(mut out, mut w, p)
+    if w.overflow { -2i64 } else { w.pos.to_i64() }
+}
+
+@export("gbcv_parse_to_resolver_path")
+pub fn gbcv_parse_to_resolver_path(raw: [u8], suffix: [u8], mut out: [u8]) -> i64 {
+    let .Ok(p) = grab_bcv.try_parse_single_any_passage(raw) else { return -1i64 }
+    let buf = std.bytes.Bytes.with_capacity(48)
+    grab_bcv.write_resolver_path(p, suffix, mut buf)
+    let w = grab_bcv.slice_pos_new()
+    grab_bcv.out_bytes(mut out, mut w, buf.view_of())
+    if w.overflow { -2i64 } else { w.pos.to_i64() }
+}
+
+@export("gbcv_parse_to_resolver_url")
+pub fn gbcv_parse_to_resolver_url(base_url: [u8], raw: [u8], suffix: [u8], qs: [u8], mut out: [u8]) -> i64 {
+    let .Ok(p) = grab_bcv.try_parse_single_any_passage(raw) else { return -1i64 }
+    let q = grab_bcv.parse_resolver_query_str(qs)
+    let buf = std.bytes.Bytes.with_capacity(96)
+    if !grab_bcv.try_write_resolver_url(base_url, p, suffix, q, mut buf) {
+        return -1i64
+    }
+    let w = grab_bcv.slice_pos_new()
+    grab_bcv.out_bytes(mut out, mut w, buf.view_of())
+    if w.overflow { -2i64 } else { w.pos.to_i64() }
+}
+
+@export("gbcv_parse_resolver_query_json")
+pub fn gbcv_parse_resolver_query_json(qs: [u8], mut out: [u8]) -> i64 {
+    let q = grab_bcv.parse_resolver_query_str(qs)
+    let w = grab_bcv.slice_pos_new()
+    out_resolver_query_json(mut out, mut w, q)
+    if w.overflow { -2i64 } else { w.pos.to_i64() }
+}
+
+@export("gbcv_serialize_resolver_query")
+pub fn gbcv_serialize_resolver_query(qs: [u8], mut out: [u8]) -> i64 {
+    let q = grab_bcv.parse_resolver_query_str(qs)
+    let buf = std.bytes.Bytes.with_capacity(64)
+    grab_bcv.serialize_resolver_query_into(q, mut buf)
+    let w = grab_bcv.slice_pos_new()
+    grab_bcv.out_bytes(mut out, mut w, buf.view_of())
+    if w.overflow { -2i64 } else { w.pos.to_i64() }
+}
+
+@export("gbcv_find_any_passage_json")
+pub fn gbcv_find_any_passage_json(raw: [u8], multiple: u32, mut out: [u8]) -> i64 {
+    let w = grab_bcv.slice_pos_new()
+    if multiple != 0u32 {
+        let items = grab_bcv.find_multiple_any_passages(raw)
+        grab_bcv.out_byte(mut out, mut w, 91u8)
+        let i: u64 = 0
+        while i < items.len() {
+            if i > 0 { grab_bcv.out_byte(mut out, mut w, 44u8) }
+            out_parsed_passage_json(mut out, mut w, items[i])
+            i += 1
+        }
+        grab_bcv.out_byte(mut out, mut w, 93u8)
+    } else {
+        match grab_bcv.find_single_any_passage(raw) {
+            .Some(p) => out_parsed_passage_json(mut out, mut w, p)
+            .None => grab_bcv.out_str(mut out, mut w, "null")
+        }
+    }
+    if w.overflow { -2i64 } else { w.pos.to_i64() }
+}
+
+@export("gbcv_try_parse_any_passage_json")
+pub fn gbcv_try_parse_any_passage_json(raw: [u8], multiple: u32, mut out: [u8]) -> i64 {
+    let w = grab_bcv.slice_pos_new()
+    if multiple != 0u32 {
+        match grab_bcv.try_parse_multiple_any_passages(raw) {
+            .Ok(items) => {
+                grab_bcv.out_str(mut out, mut w, "{\"ok\":true,\"value\":[")
+                let i: u64 = 0
+                while i < items.len() {
+                    if i > 0 { grab_bcv.out_byte(mut out, mut w, 44u8) }
+                    out_parsed_passage_json(mut out, mut w, items[i])
+                    i += 1
+                }
+                grab_bcv.out_str(mut out, mut w, "]}")
+            }
+            .Err(e) => {
+                grab_bcv.out_str(mut out, mut w, "{\"ok\":false,\"error\":")
+                out_parse_error_json(mut out, mut w, e)
+                grab_bcv.out_byte(mut out, mut w, 125u8)
+            }
+        }
+    } else {
+        match grab_bcv.try_parse_single_any_passage(raw) {
+            .Ok(p) => {
+                grab_bcv.out_str(mut out, mut w, "{\"ok\":true,\"value\":")
+                out_parsed_passage_json(mut out, mut w, p)
+                grab_bcv.out_byte(mut out, mut w, 125u8)
+            }
+            .Err(e) => {
+                grab_bcv.out_str(mut out, mut w, "{\"ok\":false,\"error\":")
+                out_parse_error_json(mut out, mut w, e)
+                grab_bcv.out_byte(mut out, mut w, 125u8)
+            }
+        }
+    }
+    if w.overflow { -2i64 } else { w.pos.to_i64() }
+}
+
+@export("gbcv_normalize_any_passage_json")
+pub fn gbcv_normalize_any_passage_json(raw: [u8], base_url: [u8], mut out: [u8]) -> i64 {
+    let w = grab_bcv.slice_pos_new()
+    match grab_bcv.normalize_any_passage(raw, base_url) {
+        .Some(np) => out_normalized_passage_json(mut out, mut w, np)
+        .None => grab_bcv.out_str(mut out, mut w, "null")
+    }
+    if w.overflow { -2i64 } else { w.pos.to_i64() }
+}
+
+@export("gbcv_normalize_shared_passage_json")
+pub fn gbcv_normalize_shared_passage_json(
+    url: [u8],
+    text: [u8],
+    title: [u8],
+    base_url: [u8],
+    mut out: [u8]
+) -> i64 {
+    let payload = grab_bcv.SharePayload {
+        url: std.text.from_utf8_lossy(url),
+        text: std.text.from_utf8_lossy(text),
+        title: std.text.from_utf8_lossy(title),
+    }
+    let w = grab_bcv.slice_pos_new()
+    match grab_bcv.normalize_shared_passage(payload, base_url) {
+        .Some(np) => out_normalized_passage_json(mut out, mut w, np)
+        .None => grab_bcv.out_str(mut out, mut w, "null")
+    }
+    if w.overflow { -2i64 } else { w.pos.to_i64() }
+}
+
+@export("gbcv_extract_shared_canonical")
+pub fn gbcv_extract_shared_canonical(url: [u8], text: [u8], title: [u8], mut out: [u8]) -> i64 {
+    let payload = grab_bcv.SharePayload {
+        url: std.text.from_utf8_lossy(url),
+        text: std.text.from_utf8_lossy(text),
+        title: std.text.from_utf8_lossy(title),
+    }
+    let .Some(c) = grab_bcv.extract_shared_canonical(payload) else { return -1i64 }
+    let w = grab_bcv.slice_pos_new()
+    grab_bcv.out_str(mut out, mut w, c)
+    if w.overflow { -2i64 } else { w.pos.to_i64() }
+}
+
+@export("gbcv_try_parse_shared_passage_json")
+pub fn gbcv_try_parse_shared_passage_json(url: [u8], text: [u8], title: [u8], mut out: [u8]) -> i64 {
+    let payload = grab_bcv.SharePayload {
+        url: std.text.from_utf8_lossy(url),
+        text: std.text.from_utf8_lossy(text),
+        title: std.text.from_utf8_lossy(title),
+    }
+    let w = grab_bcv.slice_pos_new()
+    match grab_bcv.try_parse_shared_passage(payload) {
+        .Ok(p) => {
+            grab_bcv.out_str(mut out, mut w, "{\"ok\":true,\"value\":")
+            out_parsed_passage_json(mut out, mut w, p)
+            grab_bcv.out_byte(mut out, mut w, 125u8)
+        }
+        .Err(e) => {
+            grab_bcv.out_str(mut out, mut w, "{\"ok\":false,\"error\":")
+            out_parse_error_json(mut out, mut w, e)
+            grab_bcv.out_byte(mut out, mut w, 125u8)
+        }
+    }
+    if w.overflow { -2i64 } else { w.pos.to_i64() }
+}
+
+@export("gbcv_autocomplete_json")
+pub fn gbcv_autocomplete_json(raw: [u8], limit: i32, mut out: [u8]) -> i64 {
+    let items = grab_bcv.autocomplete_passage(raw, limit.to_i64())
+    let w = grab_bcv.slice_pos_new()
+    out_autocomplete_json(mut out, mut w, items.view_of())
+    if w.overflow { -2i64 } else { w.pos.to_i64() }
+}
+
+@export("gbcv_has_paragraph_data")
+pub fn gbcv_has_paragraph_data(code: [u8], chapter: i32) -> i32 {
+    if grab_bcv.has_paragraph_data(code, chapter.to_i64()) { 1i32 } else { 0i32 }
+}
+
+@export("gbcv_get_paragraph_data_json")
+pub fn gbcv_get_paragraph_data_json(code: [u8], chapter: i32, mut out: [u8]) -> i64 {
+    let w = grab_bcv.slice_pos_new()
+    grab_bcv.out_byte(mut out, mut w, 91u8)
+    if chapter > 0 && chapter <= 200 {
+        if grab_bcv.osis_code_to_book_bytes(code) is .Some(b) {
+            if grab_bcv.get_paragraph_range(b, chapter.to_u16()) is .Some(rng) {
+                let i = rng.0
+                let first = true
+                while i < rng.1 {
+                    if !first { grab_bcv.out_byte(mut out, mut w, 44u8) }
+                    grab_bcv.out_str(mut out, mut w, "{\"v\":")
+                    grab_bcv.out_u64(mut out, mut w, grab_bcv.PARA_VERSES[i].to_u64())
+                    grab_bcv.out_str(mut out, mut w, ",\"s\":\"")
+                    grab_bcv.out_str(mut out, mut w, grab_bcv.para_style_name(grab_bcv.PARA_STYLES[i]))
+                    grab_bcv.out_str(mut out, mut w, "\"}")
+                    first = false
+                    i += 1
+                }
+            }
+        }
+    }
+    grab_bcv.out_byte(mut out, mut w, 93u8)
+    if w.overflow { -2i64 } else { w.pos.to_i64() }
+}
+
+@export("gbcv_get_verse_context_json")
+pub fn gbcv_get_verse_context_json(
+    raw: [u8],
+    use_para: u32,
+    max_before: u32,
+    max_after: u32,
+    respect_boundaries: u32,
+    allow_cross_ch: u32,
+    cross_ch_limit: u32,
+    mut out: [u8],
+) -> i64 {
+    let w = grab_bcv.slice_pos_new()
+    let .Ok(p) = grab_bcv.parse_passage_fast(raw) else {
+        grab_bcv.out_str(mut out, mut w, "null")
+        return if w.overflow { -2i64 } else { w.pos.to_i64() }
+    }
+    let opts = grab_bcv.ContextOptions {
+        max_before: max_before.to_u64(),
+        max_after: max_after.to_u64(),
+        respect_boundaries: respect_boundaries != 0u32,
+        allow_cross_chapter: allow_cross_ch != 0u32,
+        cross_chapter_limit: cross_ch_limit.to_u64(),
+        respect_paragraphs: true,
+        use_bundled_para_data: use_para != 0u32,
+    }
+    match grab_bcv.get_verse_context(p, opts) {
+        .Some(ctx) => out_context_selection_json(mut out, mut w, ctx)
+        .None => grab_bcv.out_str(mut out, mut w, "null")
+    }
+    if w.overflow { -2i64 } else { w.pos.to_i64() }
+}
+
+/// Custom caller-supplied paragraph styles (`"JHN.3.15:pi1;JHN.3.16:pi2;..."`) for all 29 USFM styles.
+@export("gbcv_get_verse_context_custom_json")
+pub fn gbcv_get_verse_context_custom_json(
+    raw: [u8],
+    styles_spec: [u8],
+    max_before: u32,
+    max_after: u32,
+    respect_boundaries: u32,
+    allow_cross_ch: u32,
+    cross_ch_limit: u32,
+    respect_paragraphs: u32,
+    mut out: [u8],
+) -> i64 {
+    let w = grab_bcv.slice_pos_new()
+    let .Ok(p) = grab_bcv.parse_passage_fast(raw) else {
+        grab_bcv.out_str(mut out, mut w, "null")
+        return if w.overflow { -2i64 } else { w.pos.to_i64() }
+    }
+    let styles = grab_bcv.parse_paragraph_styles_spec(styles_spec)
+    let opts = grab_bcv.ContextOptions {
+        max_before: max_before.to_u64(),
+        max_after: max_after.to_u64(),
+        respect_boundaries: respect_boundaries != 0u32,
+        allow_cross_chapter: allow_cross_ch != 0u32,
+        cross_chapter_limit: cross_ch_limit.to_u64(),
+        respect_paragraphs: respect_paragraphs != 0u32,
+        use_bundled_para_data: false,
+    }
+    match grab_bcv.get_verse_context_with_styles(p, opts, styles) {
+        .Some(ctx) => out_context_selection_json(mut out, mut w, ctx)
+        .None => grab_bcv.out_str(mut out, mut w, "null")
+    }
+    if w.overflow { -2i64 } else { w.pos.to_i64() }
+}
+
+@export("gbcv_format_context")
+pub fn gbcv_format_context(raw: [u8], use_para: u32, display: u32, mut out: [u8]) -> i64 {
+    let .Ok(p) = grab_bcv.parse_passage_fast(raw) else { return -1i64 }
+    let opts = grab_bcv.ContextOptions {
+        use_bundled_para_data: use_para != 0u32,
+    }
+    let .Some(ctx) = grab_bcv.get_verse_context(p, opts) else { return -1i64 }
+    let buf = std.bytes.Bytes.with_capacity(64)
+    grab_bcv.write_format_context(ctx, display != 0u32, mut buf)
+    let w = grab_bcv.slice_pos_new()
+    grab_bcv.out_bytes(mut out, mut w, buf.view_of())
+    if w.overflow { -2i64 } else { w.pos.to_i64() }
+}
+
+@export("gbcv_batch_parse_canonical")
+pub fn gbcv_batch_parse_canonical(lines: [u8], mut out: [u8]) -> i64 {
+    let w = grab_bcv.slice_pos_new()
+    let at: u64 = 0
+    let first = true
+    while at < lines.len() {
+        let start = at
+        let end = std.bytes.next_line(lines, mut at)
+        let line = lines[start..end]
+        if !first { grab_bcv.out_byte(mut out, mut w, 10u8) }
+        first = false
+        match grab_bcv.parse_passage_fast(line) {
+            .Ok(p) => grab_bcv.out_canonical(mut out, mut w, p)
+            .Err(_) => grab_bcv.out_str(mut out, mut w, "ERR")
+        }
+    }
+    if w.overflow { -2i64 } else { w.pos.to_i64() }
+}
+
+@export("gbcv_batch_find_multiple")
+pub fn gbcv_batch_find_multiple(lines: [u8], mut out: [u8]) -> i64 {
+    let w = grab_bcv.slice_pos_new()
+    let at: u64 = 0
+    let first_line = true
+    while at < lines.len() {
+        let start = at
+        let end = std.bytes.next_line(lines, mut at)
+        let line = lines[start..end]
+        if !first_line { grab_bcv.out_byte(mut out, mut w, 10u8) }
+        first_line = false
+        let items = grab_bcv.find_multiple_any_passages(line)
+        let i: u64 = 0
+        while i < items.len() {
+            if i > 0 { grab_bcv.out_byte(mut out, mut w, 44u8) }
+            grab_bcv.out_canonical(mut out, mut w, items[i])
+            i += 1
+        }
+    }
+    if w.overflow { -2i64 } else { w.pos.to_i64() }
+}
+
+@export("gbcv_batch_autocomplete")
+pub fn gbcv_batch_autocomplete(lines: [u8], limit: i32, mut out: [u8]) -> i64 {
+    let w = grab_bcv.slice_pos_new()
+    let at: u64 = 0
+    let first_line = true
+    while at < lines.len() {
+        let start = at
+        let end = std.bytes.next_line(lines, mut at)
+        let line = lines[start..end]
+        if !first_line { grab_bcv.out_byte(mut out, mut w, 10u8) }
+        first_line = false
+        let items = grab_bcv.autocomplete_passage(line, limit.to_i64())
+        let i: u64 = 0
+        while i < items.len() {
+            if i > 0 { grab_bcv.out_byte(mut out, mut w, 44u8) }
+            grab_bcv.out_str(mut out, mut w, items[i].canonical)
+            i += 1
+        }
+    }
+    if w.overflow { -2i64 } else { w.pos.to_i64() }
+}

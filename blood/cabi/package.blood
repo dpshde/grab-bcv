@@ -1,0 +1,15 @@
+/// C-ABI / 0-import WASM / standalone native CLI & benchmark wrapper for `grab_bcv`.
+/// Depends on the pure zero-capability `grab_bcv` library package at the repository root.
+Package {
+    name: "grab_bcv_cabi"
+    version: "0.1.12"
+    entry: "grab_bcv_cabi.main"
+    caps: [.Fs, .Stdio, .Clock, .Env]
+    test_caps: [.Fs, .Stdio, .Clock, .Env]
+    deps: [
+        Dep { name: "grab_bcv", source: .Path { path: "../.." } }
+    ]
+    ffi: Ffi {
+        symbols: ["gbcv_*"]
+    }
+}

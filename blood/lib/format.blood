@@ -1,0 +1,83 @@
+/// Human-readable passage display formatting (`formatPassageForDisplay`).
+/// Zero heap allocations when writing into caller slices.
+namespace grab_bcv
+
+pub fn out_display_part(mut dst: [u8], mut w: SlicePos, part: PassagePart, include_book: bool) {
+    if include_book {
+        out_str(mut dst, mut w, OSIS_BOOK_NAMES[part.book.to_u64()])
+        out_byte(mut dst, mut w, 32u8)
+    }
+    out_u64(mut dst, mut w, part.chapter.to_u64())
+    if part.verse > 0u16 {
+        out_byte(mut dst, mut w, 58u8)
+        out_u64(mut dst, mut w, part.verse.to_u64())
+    }
+}
+
+pub fn out_display_passage(mut dst: [u8], mut w: SlicePos, p: ParsedPassage) {
+    let same_book = p.start.book == p.end.book
+    let same_ch = same_book && p.start.chapter == p.end.chapter
+    let sv = p.start.verse > 0u16
+    let ev = p.end.verse > 0u16
+    let book_name = OSIS_BOOK_NAMES[p.start.book.to_u64()]
+
+    if same_ch && sv && ev && p.start.verse == p.end.verse {
+        out_str(mut dst, mut w, book_name)
+        out_byte(mut dst, mut w, 32u8)
+        out_u64(mut dst, mut w, p.start.chapter.to_u64())
+        out_byte(mut dst, mut w, 58u8)
+        out_u64(mut dst, mut w, p.start.verse.to_u64())
+        return
+    }
+    if same_ch && !sv && !ev {
+        out_str(mut dst, mut w, book_name)
+        out_byte(mut dst, mut w, 32u8)
+        out_u64(mut dst, mut w, p.start.chapter.to_u64())
+        return
+    }
+    if same_ch && sv && ev {
+        out_str(mut dst, mut w, book_name)
+        out_byte(mut dst, mut w, 32u8)
+        out_u64(mut dst, mut w, p.start.chapter.to_u64())
+        out_byte(mut dst, mut w, 58u8)
+        out_u64(mut dst, mut w, p.start.verse.to_u64())
+        out_byte(mut dst, mut w, 45u8)
+        out_u64(mut dst, mut w, p.end.verse.to_u64())
+        return
+    }
+    if same_book && !sv && !ev {
+        out_str(mut dst, mut w, book_name)
+        out_byte(mut dst, mut w, 32u8)
+        out_u64(mut dst, mut w, p.start.chapter.to_u64())
+        out_byte(mut dst, mut w, 45u8)
+        out_u64(mut dst, mut w, p.end.chapter.to_u64())
+        return
+    }
+    if same_book {
+        out_str(mut dst, mut w, book_name)
+        out_byte(mut dst, mut w, 32u8)
+        out_display_part(mut dst, mut w, p.start, false)
+        out_byte(mut dst, mut w, 45u8)
+        out_display_part(mut dst, mut w, p.end, false)
+        return
+    }
+    out_display_part(mut dst, mut w, p.start, true)
+    out_byte(mut dst, mut w, 45u8)
+    out_display_part(mut dst, mut w, p.end, true)
+}
+
+pub fn write_display_passage(p: ParsedPassage, mut out: std.bytes.Bytes) {
+    let buf: [u8; 96] = [0u8; 96]
+    let w = slice_pos_new()
+    out_display_passage(mut buf, mut w, p)
+    if !w.overflow {
+        out.push_bytes(buf[0..w.pos])
+    }
+}
+
+pub fn format_passage_for_display(p: ParsedPassage) -> str {
+    let buf: [u8; 96] = [0u8; 96]
+    let w = slice_pos_new()
+    out_display_passage(mut buf, mut w, p)
+    std.text.from_utf8_lossy(buf[0..w.pos])
+}
